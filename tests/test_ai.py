@@ -8,7 +8,7 @@ import httpx
 import pytest
 from typesafe_sdk import Noul, NoulAnswer
 
-from aadd.ai import AI, DocumentMasks, PLAN_EXTRACT, document_masks, necessity, parse_response
+from aadd.ai import AI, DocumentMasks, PLAN_EXTRACT, document_masks, necessity, parse_response, tokenizer
 from aadd.config import Settings, load_settings
 from aadd.external import ServiceError
 from aadd.models import Attachment, Change, Extraction, ExtractionPlan, Project, Snapshot
@@ -92,6 +92,100 @@ async def test_assessment_uses_sdk_question_and_probability(monkeypatch):
     document = Snapshot(document_id='a', file_path='a.md', text='# 仕様', sha256='hash')
     assert (await ai.assess(Change(summary='変更'), document)).score == 0.91
     assert isinstance(method.call_args.args[1]['needs_modification'], Noul)
+    method.assert_awaited_once()
+
+
+async def test_assessment_uses_context_window_from_env_toml(tmp_path, monkeypatch):
+    config = tmp_path / 'env.toml'
+    config.write_text(
+        '[auth]\ntype = "api_key"\n'
+        '[[models]]\nname = "custom-decision"\nprovider = "foundry"\n'
+        'endpoint = "https://example.test"\ndeployment = "decision"\n'
+        'api_key = "test-key"\ncontext_window = 64000\n',
+        encoding='utf-8',
+    )
+    ai = AI(Settings(ai_config=config, decision_model='custom-decision', retry_count=0))
+    response = DecisionResponse(model='decision', usage={},
+                                answers={'needs_modification': NoulAnswer(noul=0.7)})
+    method = AsyncMock(return_value=response)
+    text = '# 前半\n' + ' x' * 18000 + '\n# 後半\n' + ' y' * 18000
+    document = Snapshot(document_id='a', file_path='a.md', text=text, sha256='hash')
+    try:
+        client = await ai.client('custom-decision')
+        monkeypatch.setattr(client.decision, 'system_one', method)
+        await ai.assess(Change(summary='変更'), document)
+    finally:
+        await ai.close()
+    method.assert_awaited_once()
+    state, questions = method.call_args.args
+    assert json.loads(state)['specification'] == text
+    assert 32000 < len(tokenizer().encode(state + questions['needs_modification'].instructions)) <= 64000 - 2048
+
+
+async def test_assessment_splits_only_oversized_sections_and_uses_max(monkeypatch):
+    ai = AI(Settings())
+    secret = '秘密社'
+    requests = use_sensitive_redactor(ai, secret)
+    parts = [
+        '# 短い章\n## 分割しない\n' + ' x' * 16000 + '\n',
+        '# 長い章\n~~~md\n# コード内\n~~~\n' + ' y' * 7000 + '\n',
+        '## 前半\n' + ' z' * 16000 + f'\n{secret}\n',
+        '## 後半\n' + ' w' * 10000,
+    ]
+    responses = [DecisionResponse(model=f'decision-{i}', usage={'input_tokens': 100},
+                                  answers={'needs_modification': NoulAnswer(noul=score)})
+                 for i, score in enumerate([0.3, 0.8, 0.9, 0.2])]
+    method = AsyncMock(side_effect=responses)
+    client = SimpleNamespace(context_window=32000, decision=SimpleNamespace(system_one=method))
+    monkeypatch.setattr(ai, 'client', AsyncMock(return_value=client))
+    document = Snapshot(document_id='a', file_path='a.md', text=''.join(parts), sha256='hash')
+    usage = RunUsage()
+    token = run_usage.set(usage)
+    try:
+        result = await ai.assess(Change(summary=secret), document)
+    finally:
+        run_usage.reset(token)
+    assert (result.score, result.model) == (0.9, 'decision-2')
+    assert usage.decision.calls == 4
+    payloads = []
+    for call in method.await_args_list:
+        state, questions = call.args
+        question = questions['needs_modification'].instructions
+        assert len(tokenizer().encode(state + question)) <= 32000 - 2048
+        assert secret not in state
+        payloads.append(json.loads(state))
+    assert [p['specification'] for p in payloads] == [part.replace(secret, '[社1]') for part in parts]
+    assert all(p['change']['summary'] == '[社1]' for p in payloads)
+    assert [path for path, _ in requests] == ['/mask', '/mask']
+
+
+async def test_assessment_splits_overlong_line_without_losing_text(monkeypatch):
+    ai = AI(Settings(max_input_tokens=200))
+    response = DecisionResponse(model='decision', usage={},
+                                answers={'needs_modification': NoulAnswer(noul=0.7)})
+    method = AsyncMock(return_value=response)
+    client = SimpleNamespace(context_window=32000, decision=SimpleNamespace(system_one=method))
+    monkeypatch.setattr(ai, 'client', AsyncMock(return_value=client))
+    document = Snapshot(document_id='a', file_path='a.md', text='"\\日本語' * 200, sha256='hash')
+    await ai.assess(Change(summary='変更'), document)
+    parts = []
+    for call in method.await_args_list:
+        state, questions = call.args
+        assert len(tokenizer().encode(state + questions['needs_modification'].instructions)) <= 200
+        parts.append(json.loads(state)['specification'])
+    assert len(parts) > 1
+    assert ''.join(parts) == document.text
+
+
+async def test_assessment_rejects_change_that_alone_exceeds_budget(monkeypatch):
+    ai = AI(Settings(max_input_tokens=200))
+    method = AsyncMock()
+    client = SimpleNamespace(context_window=32000, decision=SimpleNamespace(system_one=method))
+    monkeypatch.setattr(ai, 'client', AsyncMock(return_value=client))
+    document = Snapshot(document_id='a', file_path='a.md', text='短い仕様書', sha256='hash')
+    with pytest.raises(ServiceError, match='トークン上限'):
+        await ai.assess(Change(summary=' x' * 300), document)
+    method.assert_not_awaited()
 
 
 async def test_structured_invalid_response_is_retried(monkeypatch, role_settings):

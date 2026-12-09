@@ -169,8 +169,7 @@ tr.selected td { background: #f0f8f2; }
 .mobile-only { display: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes settle { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
-.workspace > section { animation: settle .25s ease-out; }
-@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; } }
+@media (prefers-reduced-motion: no-preference) { .workspace > section { animation: settle .25s ease-out; } }
 @media (min-width: 1500px) { .workspace { padding-top: 44px; } .app-layout { grid-template-columns: 272px minmax(0, 1fr); } }
 @media (max-width: 1000px) { .app-layout { grid-template-columns: 210px minmax(0, 1fr); } .workspace { padding: 28px 24px 48px; } .steps { padding-inline: 24px; } .before-after { gap: 14px; } .notice { margin-inline: 24px; } }
 @media (max-width: 760px) {

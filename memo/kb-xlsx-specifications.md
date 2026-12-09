@@ -23,3 +23,8 @@
 
 - Excel 原本を `.xlsx` のまま `POST /documents` に送り、変換後のチャンクを取得して差分の原文にする。AADD の MarkItDown 依存は削除した。
 - 要求整理・必要性判断・修正案生成では同じ `content_hash` で変換済み文書をマスクする。移行前の保存済み本文のみ Markdown アップロードを維持する。
+
+## Markdown 仕様書への切り戻し
+
+- `仕様/` のスコープは変更せず、検索結果の採用条件を `.md` に戻す。
+- KB から取得した Markdown を差分の原文とし、既存の multipart マスク経路に渡す。保存済みの Excel 実行用の `content_hash` 経路は残す。

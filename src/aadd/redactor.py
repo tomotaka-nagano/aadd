@@ -4,7 +4,7 @@ import re
 from typing import TypeVar
 
 import httpx
-from pydantic import BaseModel, Field, JsonValue, StrictStr
+from pydantic import BaseModel, JsonValue, StrictStr
 
 from aadd.config import Settings
 from aadd.external import ServiceError, call_service
@@ -87,14 +87,6 @@ class UnmaskResult(BaseModel):
     restored_text: StrictStr
 
 
-class DocumentReference(BaseModel):
-    content_hash: str = Field(pattern=r'^[0-9a-f]{64}$')
-
-
-class ConvertedDocument(DocumentReference):
-    chunks: list[StrictStr]
-
-
 class Redactor:
     def __init__(self, settings: Settings, transport: httpx.AsyncBaseTransport | None = None):
         self.settings = settings
@@ -116,15 +108,6 @@ class Redactor:
                 return schema.model_validate(response.json())
 
         return await call_service(operation, self.settings, 'マスクAPIの処理')
-
-    async def convert_workbook(self, filename: str, workbook: bytes) -> ConvertedDocument:
-        mime_type = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-        reference = await self.request('POST', '/documents', DocumentReference,
-                                       files={'file': (filename, workbook, mime_type)})
-        document = await self.request('GET', f'/documents/{reference.content_hash}', ConvertedDocument)
-        if document.content_hash != reference.content_hash:
-            raise ServiceError('マスクAPIから取得した変換結果の文書IDが一致しません。')
-        return document
 
     async def mask(self, texts: list[str]) -> MaskResult:
         parts: list[dict[str, JsonValue]] = [{'id': str(index), 'text': text} for index, text in enumerate(texts)]

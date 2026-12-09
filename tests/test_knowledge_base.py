@@ -2,58 +2,19 @@ import asyncio
 import base64
 import hashlib
 import json
-from email import policy
-from email.parser import BytesParser
-from io import BytesIO
 
 import httpx
 import pytest
 from mcp.server.fastmcp import FastMCP
-from openpyxl import Workbook
 
 from aadd.config import Settings
 from aadd.external import ServiceError
 from aadd.knowledge_base import KnowledgeBase
 from aadd.models import Candidate, Change
-from aadd.redactor import Redactor
 
 
-CANDIDATE = Candidate(document_id='a', file_path='仕様/spec.XLSX', title='Spec', max_score=0.8)
-CONTENT_HASH = 'a' * 64
-CONVERTED_CHUNKS = ['| 項目 | 仕様 |\n|---|---|', '| 停止 | 変更前 |']
-
-
-@pytest.fixture
-def workbook_base64():
-    workbook = Workbook()
-    sheet = workbook.active
-    assert sheet is not None
-    sheet.title = '機能仕様'
-    sheet.append(['項目', '仕様'])
-    sheet.append(['停止', '変更前'])
-    with BytesIO() as stream:
-        workbook.save(stream)
-        return base64.b64encode(stream.getvalue()).decode('ascii')
-
-
-@pytest.fixture
-def conversion_api(workbook_base64):
-    requests = []
-
-    def handler(request):
-        requests.append((request.method, request.url.path))
-        if request.method == 'POST':
-            header = f'Content-Type: {request.headers["Content-Type"]}\r\n\r\n'
-            form = BytesParser(policy=policy.default).parsebytes(header.encode('ascii') + request.content)
-            file, = form.iter_parts()
-            assert file.get_param('name', header='Content-Disposition') == 'file'
-            assert file.get_filename() == 'spec.XLSX'
-            assert file.get_payload(decode=True) == base64.b64decode(workbook_base64)
-            return httpx.Response(200, json={'content_hash': CONTENT_HASH})
-        assert request.url.path == f'/documents/{CONTENT_HASH}'
-        return httpx.Response(200, json={'content_hash': CONTENT_HASH, 'chunks': CONVERTED_CHUNKS})
-
-    return httpx.MockTransport(handler), requests
+CANDIDATE = Candidate(document_id='a', file_path='仕様/spec.MD', title='Spec', max_score=0.8)
+MARKDOWN = '# 機能仕様\r\n\r\n| 項目 | 仕様 |\r\n|---|---|\r\n| 停止 | 変更前 |\r\n'
 
 
 def protocol_transport(data, *, structured=True, is_error=False):
@@ -90,14 +51,13 @@ def protocol_transport(data, *, structured=True, is_error=False):
 async def test_search_uses_mcp_and_preserves_filters(url, structured):
     item = CANDIDATE.model_dump()
     transport, requests = protocol_transport({'documents': [
-        item, {**item, 'max_score': 0.9}, {**item, 'document_id': 'b', 'file_path': '仕様/old.md'},
-        {**item, 'document_id': 'c', 'file_path': '仕様/x.xls'},
+        item, {**item, 'max_score': 0.9}, {**item, 'document_id': 'b', 'file_path': '仕様/old.xlsx'},
+        {**item, 'document_id': 'c', 'file_path': '仕様/x.pdf'},
     ]}, structured=structured)
     settings = Settings(kb_url=url, kb_headers={'Authorization': 'Bearer test'}, scope_paths=['仕様/'],
                         exclude_paths=['仕様/旧版/'], search_mode='semantic', candidate_limit=3)
     result = await KnowledgeBase(settings, transport).search(Change(summary='変更', before='前', after='後'))
-    assert len(result) == 1
-    assert result[0].max_score == 0.9
+    assert result == [CANDIDATE.model_copy(update={'max_score': 0.9})]
     assert {request.url.path for request in requests} == {'/proxy/mcp' if '/proxy/' in url else '/mcp'}
     assert all(request.headers['Authorization'] == 'Bearer test' for request in requests)
     messages = [json.loads(request.content) for request in requests if request.method == 'POST']
@@ -112,42 +72,34 @@ async def test_search_uses_mcp_and_preserves_filters(url, structured):
     assert requests[-1].method == 'DELETE'
 
 
-async def test_download_uses_markdown_converted_by_redactor(workbook_base64, conversion_api):
-    transport, requests = protocol_transport(
-        {'status': 'success', 'content': workbook_base64, 'encoding': 'base64'})
-    redactor_transport, conversions = conversion_api
-    settings = Settings(retry_count=0)
-    redactor = Redactor(settings, redactor_transport)
-    snapshot = await KnowledgeBase(settings, transport, redactor=redactor).download(CANDIDATE)
+@pytest.mark.parametrize('encoding', ['text', 'base64'])
+async def test_download_preserves_original_markdown(encoding):
+    content = MARKDOWN if encoding == 'text' else base64.b64encode(MARKDOWN.encode()).decode('ascii')
+    transport, requests = protocol_transport({'status': 'success', 'content': content, 'encoding': encoding})
+    snapshot = await KnowledgeBase(Settings(), transport).download(CANDIDATE)
     assert snapshot.file_path == CANDIDATE.file_path
-    assert snapshot.text == '\n\n'.join(CONVERTED_CHUNKS)
-    assert snapshot.redactor_content_hash == CONTENT_HASH
-    assert conversions == [('POST', '/documents'), ('GET', f'/documents/{CONTENT_HASH}')]
-    assert snapshot.sha256 == hashlib.sha256(snapshot.text.encode()).hexdigest()
+    assert snapshot.text == MARKDOWN
+    assert snapshot.redactor_content_hash is None
+    assert snapshot.sha256 == hashlib.sha256(MARKDOWN.encode()).hexdigest()
     messages = [json.loads(request.content) for request in requests if request.method == 'POST']
     call = next(message for message in messages if message['method'] == 'tools/call')
     assert call['params'] == {'name': 'download_document', 'arguments': {
-        'document_id': 'a', 'encoding': 'base64', 'include_images': False,
+        'document_id': 'a', 'encoding': 'text', 'include_images': False,
     }}
 
 
-@pytest.mark.parametrize('encoding, content', [('text', '# 仕様'), ('base64', '%%%'), ('base64', 'bm90IHppcA==')])
-async def test_download_rejects_non_xlsx_content(encoding, content):
+@pytest.mark.parametrize('encoding, content', [('binary', '# 仕様'), ('base64', '%%%'), ('base64', '/w==')])
+async def test_download_rejects_invalid_markdown_encoding(encoding, content):
     transport, _ = protocol_transport({'status': 'success', 'content': content, 'encoding': encoding})
     with pytest.raises(ServiceError):
         await KnowledgeBase(Settings(), transport).download(CANDIDATE)
 
 
-@pytest.mark.parametrize('limit, message', [
-    ({'max_file_bytes': 3}, 'ファイルサイズ'),
-    ({'max_document_chars': 3}, '文字数上限'),
-])
-async def test_download_rejects_oversized_xlsx(workbook_base64, conversion_api, limit, message):
-    transport, _ = protocol_transport({'status': 'success', 'content': workbook_base64, 'encoding': 'base64'})
-    settings = Settings(retry_count=0, **limit)
-    redactor = Redactor(settings, conversion_api[0])
-    with pytest.raises(ServiceError, match=message):
-        await KnowledgeBase(settings, transport, redactor=redactor).download(CANDIDATE)
+@pytest.mark.parametrize('content', [' \n', MARKDOWN])
+async def test_download_rejects_empty_or_oversized_markdown(content):
+    transport, _ = protocol_transport({'status': 'success', 'content': content, 'encoding': 'text'})
+    with pytest.raises(ServiceError, match='空、または文字数上限超過'):
+        await KnowledgeBase(Settings(max_document_chars=3), transport).download(CANDIDATE)
 
 
 @pytest.mark.parametrize('data, is_error', [
@@ -195,7 +147,7 @@ async def test_timeout_is_an_explicit_failure():
 
 
 @pytest.mark.parametrize('json_response', [True, False])
-async def test_roundtrip_with_real_fastmcp(json_response, workbook_base64, conversion_api):
+async def test_roundtrip_with_real_fastmcp(json_response):
     server = FastMCP('kb-mcp-test', stateless_http=True, json_response=json_response)
 
     @server.tool()
@@ -206,13 +158,12 @@ async def test_roundtrip_with_real_fastmcp(json_response, workbook_base64, conve
 
     @server.tool()
     async def download_document(document_id: str, encoding: str, include_images: bool) -> dict:
-        assert (document_id, encoding, include_images) == ('a', 'base64', False)
-        return {'status': 'success', 'content': workbook_base64, 'encoding': encoding}
+        assert (document_id, encoding, include_images) == ('a', 'text', False)
+        return {'status': 'success', 'content': MARKDOWN, 'encoding': encoding}
 
     app = server.streamable_http_app()
     async with app.router.lifespan_context(app):
-        settings = Settings(retry_count=0)
-        kb = KnowledgeBase(settings, httpx.ASGITransport(app=app), redactor=Redactor(settings, conversion_api[0]))
+        kb = KnowledgeBase(Settings(retry_count=0), httpx.ASGITransport(app=app))
         candidates = await kb.search(Change(summary='変更'))
         assert candidates == [CANDIDATE]
-        assert '| 停止 | 変更前 |' in (await kb.download(candidates[0])).text
+        assert (await kb.download(candidates[0])).text == MARKDOWN

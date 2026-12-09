@@ -132,6 +132,11 @@ summary { cursor: pointer; color: var(--muted); font-size: 11px; line-height: 1.
 .progress-heading { display: flex; align-items: center; gap: 9px; font-size: 13px; font-weight: 600; }
 .progress-heading.running svg, .spinning { animation: spin 1.3s linear infinite; }
 .progress-counts { color: var(--muted); font-size: 11px; margin-top: 10px; }
+.progress-log, .progress-draft { margin-bottom: 22px; overflow-wrap: anywhere; }
+.progress-log h2, .progress-draft h2, .progress-draft h3 { font-size: 13px; }
+.progress-log ul { max-height: 16rem; overflow: auto; padding-inline-start: 24px; }
+.progress-log li, .progress-draft p { white-space: pre-wrap; margin-block: 6px; font-size: 13px; }
+.progress-draft article { border-top: 1px solid var(--line); padding-block: 8px; }
 .run-issues:not(:empty) { border-left: 3px solid #bd8a2c; border-radius: 8px; padding: 12px 16px; background: #fffaed; margin-bottom: 24px; }
 .run-issues p { margin: 0 0 10px; font-size: 12px; line-height: 1.9; overflow-wrap: anywhere; }
 .run-issues .button { margin-top: 6px; }

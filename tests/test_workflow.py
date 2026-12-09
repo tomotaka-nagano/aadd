@@ -160,7 +160,45 @@ async def test_requirement_refinement_without_kb_keeps_draft_with_warning(tmp_pa
     saved, result = store.find_run(run.id)
     assert saved.changes[0].after == '2秒' and saved.changes[0].before is None
     assert result.status == 'completed' and any('失敗' in warning for warning in result.extraction_warnings)
+    assert any('検索または検索語のマスクに失敗' in entry for entry in result.progress)
+    assert any('探索終了：追加で確認できる既存仕様がありません' in entry for entry in result.progress)
     assert ai.rounds == []
+
+
+async def test_extraction_progress_exposes_draft_and_file_before_refinement_finishes(tmp_path):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class WaitingAI(RefiningAI):
+        async def refine(self, data, draft, evidence):
+            started.set()
+            await release.wait()
+            return Refinement.model_validate({
+                'changes': [{'summary': '時間変更', 'before': '1秒', 'after': '2秒', 'evidence_ids': ['kb_1']}],
+                'search_reason': '現行仕様で変更前の秒数を確認できた',
+            })
+
+    store = Store(tmp_path)
+    project = store.create(Project(title='Test', request='変更', changes=[Change(summary='確定済み')]))
+    engine = Workflow(store, Settings(), WaitingAI(), RefiningKB())
+    run = await engine.start(project.id, 'extract', 0)
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        saved, active = store.find_run(run.id)
+        assert active.status == 'running'
+        assert saved.changes[0].summary == '確定済み'
+        assert active.extraction_draft[0].after == '2秒'
+        assert any('追加探索が必要：q1の既存仕様を確認' in entry for entry in active.progress)
+        assert '既存仕様を照合中：q1.md / q2.md' in active.progress
+    finally:
+        release.set()
+        await finish(engine)
+    saved, completed = store.find_run(run.id)
+    assert saved.changes[0].before == '1秒'
+    assert completed.extraction_draft is None
+    assert 'q1.md：整理の根拠に採用' in completed.progress
+    assert 'q2.md：根拠には使われなかった' in completed.progress
+    assert '追加探索なし' in completed.progress[-1]
+    assert '現行仕様で変更前の秒数を確認できた' in completed.progress[-1]
 
 
 async def test_empty_scope_extraction_completes_but_cannot_generate(tmp_path):
@@ -233,8 +271,39 @@ async def test_no_candidates_requires_review(tmp_path):
     engine = Workflow(store, Settings(), FakeAI(), EmptyKB())
     run = await engine.start(project.id, 'generate', 0)
     await finish(engine)
-    assert store.find_run(run.id)[1].status == 'review'
-    assert not store.find_run(run.id)[1].proposals
+    _, result = store.find_run(run.id)
+    assert result.status == 'review'
+    assert not result.proposals
+    assert '検索候補なし。自動で追加探索せず' in result.progress[-1]
+
+
+async def test_generation_progress_exposes_pending_and_completed_assessments(tmp_path):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class WaitingAI(FakeAI):
+        async def assess(self, change, document):
+            if document.document_id == 'b':
+                started.set()
+                await release.wait()
+            return await super().assess(change, document)
+
+    store = Store(tmp_path)
+    project = store.create(Project(title='Test', request='変更', changes=[Change(summary='時間変更')]))
+    engine = Workflow(store, Settings(concurrency=1, necessity_threshold=0.6), WaitingAI(), FakeKB())
+    run = await engine.start(project.id, 'generate', 0)
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        _, active = store.find_run(run.id)
+        assert active.status == 'running'
+        assert 'b.md：取得・修正必要性の判断中' in active.progress
+        assert any('a.md：decision の修正必要性 0.9' in entry for entry in active.progress)
+    finally:
+        release.set()
+        await finish(engine)
+    _, completed = store.find_run(run.id)
+    assert any('b.md：decision の修正必要性 0.6（0〜1、しきい値 0.6 以下・選定対象外）' in entry
+               for entry in completed.progress)
+    assert 'a.md を選定。必要性の最高値 0.9 がしきい値 0.6 を超えたため、追加探索せず' in completed.progress[-1]
 
 
 def test_tie_break_and_unnecessary():

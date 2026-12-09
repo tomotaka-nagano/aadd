@@ -68,6 +68,11 @@
         <section id="changes-panel" aria-labelledby="changes-heading" hidden>
           <div class="section-heading"><div><span class="eyebrow">Change items</span><h1 id="changes-heading">変更内容</h1></div><span id="revision" class="metadata"></span></div>
           <div id="extraction-status" class="empty-state" role="status" hidden></div>
+          <div id="extraction-draft" class="progress-draft" hidden></div>
+          <section id="extraction-progress" class="progress-log" aria-label="要求整理の途中経過" hidden>
+            <h2>要求整理の途中経過</h2>
+            <ul aria-live="polite" aria-relevant="additions"></ul>
+          </section>
           <form id="changes-form">
             <fieldset id="change-fields"><div id="change-list"></div></fieldset>
             <div class="change-actions"><button id="add-change" type="button" class="button secondary"><i data-lucide="plus"></i>変更を追加</button><span id="dirty-state" class="muted" aria-live="polite"></span></div>
@@ -77,6 +82,10 @@
         <section id="results-panel" aria-labelledby="results-heading" hidden>
           <div class="section-heading"><div><span class="eyebrow">Proposals</span><h1 id="results-heading">修正案</h1></div><select id="run-select" aria-label="実行履歴"></select></div>
           <div id="progress" class="progress" aria-live="polite" hidden></div>
+          <section id="generation-progress" class="progress-log" aria-label="修正案作成の途中経過" hidden>
+            <h2>修正案作成の途中経過</h2>
+            <ul aria-live="polite" aria-relevant="additions"></ul>
+          </section>
           <div id="run-issues" class="run-issues"></div>
           <div id="result-empty" class="empty-state">修正案はまだありません。</div>
           <div id="proposal-area" hidden>

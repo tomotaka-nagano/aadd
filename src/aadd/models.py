@@ -33,6 +33,7 @@ class SpecificationSearch(BaseModel):
 
 class ExtractionPlan(Extraction):
     searches: list[SpecificationSearch] = Field(default_factory=list, max_length=12)
+    search_reason: str = Field(default='', max_length=500)
 
 
 class RefinedChange(Change):
@@ -124,6 +125,8 @@ class Run(BaseModel):
     proposals: dict[str, Proposal] = Field(default_factory=dict)
     issues: list[str] = Field(default_factory=list)
     extraction_warnings: list[str] = Field(default_factory=list)
+    progress: list[str] = Field(default_factory=list)
+    extraction_draft: list[Change] | None = None
     attempt: int = Field(default=1, ge=1)
 
 

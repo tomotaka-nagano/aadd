@@ -221,6 +221,8 @@ function renderChanges() {
 
 function renderExtractionStatus() {
   const last = [...state.project.runs].reverse().find((run) => run.kind === 'extract');
+  renderDraft(last?.extraction_draft);
+  renderProgressLog('#extraction-progress', last);
   const extracting = last?.kind === 'extract' && last.status === 'running';
   const warnings = last?.status === 'completed' ? last.extraction_warnings || [] : [];
   const status = $('#extraction-status');
@@ -246,6 +248,40 @@ function renderExtractionStatus() {
     retry.addEventListener('click', () => action(() => retryRun(last.id)));
     status.append(retry);
   }
+}
+
+function renderDraft(changes) {
+  const draft = $('#extraction-draft');
+  const key = JSON.stringify(changes ?? null);
+  if (draft.dataset.key === key) return;
+  draft.dataset.key = key;
+  draft.hidden = !changes;
+  draft.replaceChildren();
+  if (!changes) return;
+  draft.append(node('h2', '', '現時点の整理案（暫定・編集不可）'));
+  if (!changes.length) draft.append(node('p', '', '現時点では対象の変更はありません。'));
+  for (const change of changes) {
+    const item = node('article');
+    item.append(node('h3', '', change.summary));
+    for (const [label, value] of [['変更前', change.before], ['変更後', change.after],
+      ['出典', change.sources.join('\n')], ['不明点', change.unknowns.join('\n')]]) {
+      item.append(node('p', '', `${label}：${value || '未記載'}`));
+    }
+    draft.append(item);
+  }
+}
+
+function renderProgressLog(selector, run) {
+  const section = $(selector);
+  const list = section.querySelector('ul');
+  const entries = run?.progress || [];
+  const key = run ? `${run.id}:${run.attempt}` : '';
+  if (section.dataset.run !== key || list.children.length > entries.length) {
+    list.replaceChildren();
+    section.dataset.run = key;
+  }
+  for (const entry of entries.slice(list.children.length)) list.prepend(node('li', '', entry));
+  section.hidden = !entries.length;
 }
 
 function collectChanges() {
@@ -327,6 +363,7 @@ function renderResults() {
   select.hidden = !runs.length;
   if (run) select.value = run.id;
   $('#progress').hidden = !run;
+  renderProgressLog('#generation-progress', run);
   $('#run-issues').replaceChildren();
   $('#proposal-area').hidden = !run || !Object.keys(run.proposals).length;
   $('#result-empty').hidden = Boolean(run && (Object.keys(run.proposals).length || run.status === 'running'));

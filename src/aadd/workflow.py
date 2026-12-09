@@ -8,7 +8,7 @@ from aadd.ai import AI, DocumentMasks, document_masks
 from aadd.config import Settings
 from aadd.external import ServiceError
 from aadd.knowledge_base import KnowledgeBase
-from aadd.models import Change, ChangeUpdate, ExtractionPlan, Project, Proposal, Run, identifier
+from aadd.models import Assessment, Candidate, Change, ChangeUpdate, ExtractionPlan, Project, Proposal, Run, identifier
 from aadd.storage import Conflict, Store, editable, finish_write
 from aadd.usage import RunUsage, run_usage
 
@@ -96,6 +96,10 @@ class Workflow:
         run.progress.append(message)
         await self.checkpoint(project, run)
 
+    async def document_step(self, project: Project, run: Run, document_id: str, message: str) -> None:
+        run.active_steps[document_id] = message
+        await self.report(project, run, message)
+
     async def report_draft(self, project: Project, run: Run, draft: ExtractionPlan, heading: str) -> None:
         run.extraction_draft = [Change.model_validate(item.model_dump()) for item in draft.changes]
         questions = ' / '.join(item.question for item in draft.searches)
@@ -118,6 +122,7 @@ class Workflow:
                     run.status, run.issues = 'interrupted', ['処理が中断しました。再実行できます。']
             except Exception as error:
                 run.status, run.issues = 'failed', [self.error_message(error)]
+            run.active_steps.clear()
             await self.checkpoint(project, run)
         finally:
             document_masks.reset(mask_token)
@@ -133,8 +138,10 @@ class Workflow:
         return f'処理に失敗しました（{type(error).__name__}）。入力・設定を確認して再実行してください。'
 
     async def extract(self, project: Project, run: Run) -> None:
-        await self.stage(project, run, 'extracting')
+        await self.stage(project, run, 'preparing_extraction')
         data = await self.ai.extraction_data(project)
+        run.stage = 'extracting'
+        await self.report(project, run, '変更内容を抽出中 (LLM への問い合わせ)')
         draft = await self.ai.plan_extraction(data)
         await self.report_draft(project, run, draft, '初稿を作成')
         if draft.searches:
@@ -162,7 +169,8 @@ class Workflow:
         run.status, run.stage = 'completed', 'awaiting_confirmation'
         run.extraction_draft = None
 
-    async def refinement_candidates(self, searches, seen_queries: set[str], warnings: list[str]):
+    async def refinement_candidates(self, project: Project, run: Run, searches, seen_queries: set[str],
+                                    warnings: list[str]):
         queries = 0
         results = []
         for item in searches:
@@ -171,11 +179,14 @@ class Workflow:
                 continue
             seen_queries.add(key)
             queries += 1
+            await self.stage(project, run, 'checking_search_query')
             try:
                 query = await self.ai.search_query(item)
                 if not query:
                     warnings.append('マスクで検出した語や伏せ字を含むなど、安全に送信できない検索語がありました。')
                 else:
+                    run.stage = 'searching_requirements'
+                    await self.report(project, run, 'ナレッジベースで既存仕様を検索中')
                     documents = await self.kb.search_query(query)
                     if not documents:
                         warnings.append('検索に一致する既存仕様が見つかりませんでした。')
@@ -203,6 +214,7 @@ class Workflow:
             if document_id in attempted:
                 continue
             attempted.add(document_id)
+            run.stage = 'fetching_requirements'
             await self.report(project, run, f'{candidate.file_path}：取得・マスク中')
             try:
                 async with self.semaphore:
@@ -226,9 +238,8 @@ class Workflow:
         seen_queries, attempted = set(), set()
         evidence, warnings = [], []
         for _ in range(self.settings.refinement_max_rounds):
-            await self.stage(project, run, 'searching_requirements')
             warning_count = len(warnings)
-            candidates = await self.refinement_candidates(draft.searches, seen_queries, warnings)
+            candidates = await self.refinement_candidates(project, run, draft.searches, seen_queries, warnings)
             run.progress.extend(dict.fromkeys(warnings[warning_count:]))
             found = await self.refinement_downloads(project, run, candidates, attempted, warnings)
             if not found:
@@ -292,8 +303,9 @@ class Workflow:
             return
         try:
             run.progress.append(f'「{change.summary}」の対象仕様書を検索・確認')
-            await self.stage(project, run, 'searching')
             if change.id not in run.candidates:
+                run.stage = 'searching'
+                await self.report(project, run, 'ナレッジベースで修正対象の仕様書を検索中')
                 run.candidates[change.id] = await self.kb.search(change)
                 await self.checkpoint(project, run)
             await self.evaluate_candidates(project, run, change)
@@ -332,12 +344,8 @@ class Workflow:
             if document_id in run.assessments[change.id]:
                 return
             path = candidate.file_path
-            await self.report(project, run, f'{path}：取得・修正必要性の判断中')
             try:
-                if document_id not in run.documents:
-                    run.documents[document_id] = await self.kb.download(candidate)
-                    await self.checkpoint(project, run)
-                assessment = await self.ai.assess(change, run.documents[document_id])
+                assessment = await self.assess_candidate(project, run, change, candidate)
             except Exception as error:
                 await self.report(project, run, f'{path}：判断未完了。{self.error_message(error)}')
                 raise
@@ -347,9 +355,21 @@ class Workflow:
             await self.report(project, run, f'{path}：{assessment.model} の修正必要性 {assessment.score}'
                               f'（0〜1、しきい値 {threshold} {comparison}）')
 
+    async def assess_candidate(self, project: Project, run: Run, change: Change, candidate: Candidate) -> Assessment:
+        document_id, path = candidate.document_id, candidate.file_path
+        try:
+            if document_id not in run.documents:
+                await self.document_step(project, run, document_id, f'ナレッジベースから仕様書を取得中 ({path})')
+                run.documents[document_id] = await self.kb.download(candidate)
+            await self.document_step(project, run, document_id, f'判断モデルに問い合わせ中 ({path})')
+            return await self.ai.assess(change, run.documents[document_id])
+        finally:
+            run.active_steps.pop(document_id, None)
+
     async def propose(self, project: Project, run: Run, document_id: str, changes) -> None:
-        await self.stage(project, run, 'generating')
         document = run.documents[document_id]
+        run.stage = 'generating'
+        await self.document_step(project, run, document_id, f'修正案を生成中 (LLM への問い合わせ: {document.file_path})')
         try:
             generated = await self.ai.generate(changes, document)
             expected = {change.id for change in changes}
@@ -363,6 +383,8 @@ class Workflow:
                                                                      document.file_path))
         except Exception as error:
             run.issues.append(f'{document.file_path}: {self.error_message(error)}')
+        finally:
+            run.active_steps.pop(document_id, None)
         await self.checkpoint(project, run)
 
     async def retry(self, run_id: str) -> Run:
@@ -373,7 +395,8 @@ class Workflow:
             run = get_run(current, run_id)
             if run.status not in {'failed', 'review', 'interrupted'} or run.revision != current.revision:
                 raise Conflict('この実行は再開できません。最新の変更から新しく実行してください。')
-            run.status, run.issues = 'running', []
+            run.status, run.stage, run.issues = 'running', 'queued', []
+            run.active_steps.clear()
             run.attempt += 1
             run.extraction_warnings = []
             if run.kind == 'extract':

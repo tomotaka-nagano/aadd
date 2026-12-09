@@ -169,6 +169,12 @@ async def test_extraction_progress_exposes_draft_and_file_before_refinement_fini
     started, release = asyncio.Event(), asyncio.Event()
 
     class WaitingAI(RefiningAI):
+        async def plan_extraction(self, data):
+            _, active = store.find_run(run.id)
+            assert active.stage == 'extracting'
+            assert active.progress[-1] == '変更内容を抽出中 (LLM への問い合わせ)'
+            return await super().plan_extraction(data)
+
         async def refine(self, data, draft, evidence):
             started.set()
             await release.wait()
@@ -177,9 +183,16 @@ async def test_extraction_progress_exposes_draft_and_file_before_refinement_fini
                 'search_reason': '現行仕様で変更前の秒数を確認できた',
             })
 
+    class CheckingKB(RefiningKB):
+        async def search_query(self, query):
+            _, active = store.find_run(run.id)
+            assert active.stage == 'searching_requirements'
+            assert active.progress[-1] == 'ナレッジベースで既存仕様を検索中'
+            return await super().search_query(query)
+
     store = Store(tmp_path)
     project = store.create(Project(title='Test', request='変更', changes=[Change(summary='確定済み')]))
-    engine = Workflow(store, Settings(), WaitingAI(), RefiningKB())
+    engine = Workflow(store, Settings(), WaitingAI(), CheckingKB())
     run = await engine.start(project.id, 'extract', 0)
     try:
         await asyncio.wait_for(started.wait(), timeout=5)
@@ -295,15 +308,58 @@ async def test_generation_progress_exposes_pending_and_completed_assessments(tmp
         await asyncio.wait_for(started.wait(), timeout=5)
         _, active = store.find_run(run.id)
         assert active.status == 'running'
-        assert 'b.md：取得・修正必要性の判断中' in active.progress
+        assert active.active_steps == {'b': '判断モデルに問い合わせ中 (b.md)'}
+        assert '判断モデルに問い合わせ中 (b.md)' in active.progress
         assert any('a.md：decision の修正必要性 0.9' in entry for entry in active.progress)
     finally:
         release.set()
         await finish(engine)
     _, completed = store.find_run(run.id)
+    assert not completed.active_steps
     assert any('b.md：decision の修正必要性 0.6（0〜1、しきい値 0.6 以下・選定対象外）' in entry
                for entry in completed.progress)
-    assert 'a.md を選定。必要性の最高値 0.9 がしきい値 0.6 を超えたため、追加探索せず' in completed.progress[-1]
+    assert any('a.md を選定。必要性の最高値 0.9 がしきい値 0.6 を超えたため、追加探索せず' in entry
+               for entry in completed.progress)
+    assert completed.progress[-1] == '修正案を生成中 (LLM への問い合わせ: a.md)'
+
+
+async def test_generation_progress_distinguishes_concurrent_download_and_assessment(tmp_path):
+    downloading, assessing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class WaitingKB(FakeKB):
+        async def search(self, change):
+            _, active = store.find_run(run.id)
+            assert active.stage == 'searching'
+            assert active.progress[-1] == 'ナレッジベースで修正対象の仕様書を検索中'
+            return await super().search(change)
+
+        async def download(self, candidate):
+            if candidate.document_id == 'a':
+                downloading.set()
+                await release.wait()
+            return await super().download(candidate)
+
+    class WaitingAI(FakeAI):
+        async def assess(self, change, document):
+            if document.document_id == 'b':
+                assessing.set()
+                await release.wait()
+            return await super().assess(change, document)
+
+    store = Store(tmp_path)
+    project = store.create(Project(title='Test', request='変更', changes=[Change(summary='時間変更')]))
+    engine = Workflow(store, Settings(concurrency=2), WaitingAI(), WaitingKB())
+    run = await engine.start(project.id, 'generate', 0)
+    try:
+        await asyncio.wait_for(asyncio.gather(downloading.wait(), assessing.wait()), timeout=5)
+        assert store.find_run(run.id)[1].active_steps == {
+            'a': 'ナレッジベースから仕様書を取得中 (a.md)',
+            'b': '判断モデルに問い合わせ中 (b.md)',
+        }
+    finally:
+        release.set()
+        await finish(engine)
+    assert store.find_run(run.id)[1].status == 'completed'
 
 
 def test_tie_break_and_unnecessary():

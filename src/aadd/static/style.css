@@ -75,7 +75,7 @@ main { min-width: 0; background: linear-gradient(180deg, #fffafb 0, #fff 460px, 
 h1 { margin: 7px 0 0; font-size: 25px; font-weight: 700; line-height: 1.6; }
 .title-line { display: flex; align-items: center; gap: 12px; margin-top: 7px; }
 .title-line h1 { flex: none; margin: 0; }
-.run-status { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.run-status { display: flex; align-items: center; gap: 6px; min-width: 0; overflow-wrap: anywhere; color: var(--muted); font-size: 12px; }
 .run-status .spinner { flex: 0 0 18px; height: 18px; border: 2px solid currentColor; border-inline-end-color: transparent; border-radius: 50%; animation: spin 1.3s linear infinite; }
 label { display: block; font-size: 12px; color: var(--muted); }
 input:not([type=file]), textarea, select { width: 100%; border: 1px solid #e2d5dc; border-radius: 10px; color: var(--ink); background: white; padding: 12px; min-width: 0; }

@@ -5,9 +5,13 @@ const $$ = (selector) => [...document.querySelectorAll(selector)];
 const state = { project: null, files: [], dirty: false, pending: false, phase: 'request',
   selectedRun: null, selectedProposal: null, document: 'diff', epoch: 0, projects: [] };
 const statusNames = { draft: '入力済み', running: '処理中', completed: '完了', review: '要確認', failed: '失敗', interrupted: '中断' };
-const stageNames = { queued: '開始待ち', extracting: '変更内容を抽出中', searching: '仕様書を検索中',
-  searching_requirements: '要求整理のため既存仕様を確認中', refining_requirements: '既存仕様に照らして変更内容を整理中',
-  assessing: '修正必要性を判断中', generating: '修正案を生成中', finished: '完了', awaiting_confirmation: '確認待ち' };
+const stageNames = { queued: '開始待ち', preparing_extraction: '変更要求と添付資料を準備中',
+  extracting: '変更内容を抽出中 (LLM への問い合わせ)', searching: 'ナレッジベースで修正対象の仕様書を検索中',
+  checking_search_query: '既存仕様の検索語をマスク確認中', searching_requirements: 'ナレッジベースで既存仕様を検索中',
+  fetching_requirements: 'ナレッジベースから既存仕様を取得・マスク中',
+  refining_requirements: '既存仕様に照らして変更内容を整理中 (LLM への問い合わせ)',
+  assessing: '修正必要性を判断中', generating: '修正案を生成中 (LLM への問い合わせ)',
+  finished: '完了', awaiting_confirmation: '確認待ち' };
 
 function node(tag, className = '', text = '') {
   const element = document.createElement(tag);
@@ -400,7 +404,8 @@ function renderRunStatus(selector, run) {
     indicator.setAttribute('aria-hidden', 'true');
     status.replaceChildren(indicator, node('span'));
   }
-  const label = busy ? stageNames[run.stage] || statusNames.running : statusNames[run.status];
+  const steps = busy ? Object.values(run.active_steps || {}).join(' / ') : '';
+  const label = busy ? steps || stageNames[run.stage] || statusNames.running : statusNames[run.status];
   if (status.lastElementChild.textContent !== label) status.lastElementChild.textContent = label;
 }
 

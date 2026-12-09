@@ -126,6 +126,7 @@ class Run(BaseModel):
     issues: list[str] = Field(default_factory=list)
     extraction_warnings: list[str] = Field(default_factory=list)
     progress: list[str] = Field(default_factory=list)
+    active_steps: dict[str, str] = Field(default_factory=dict)
     extraction_draft: list[Change] | None = None
     attempt: int = Field(default=1, ge=1)
 

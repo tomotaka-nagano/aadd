@@ -165,6 +165,33 @@ async def test_requirement_refinement_without_kb_keeps_draft_with_warning(tmp_pa
     assert ai.rounds == []
 
 
+@pytest.mark.parametrize(('error', 'reason'), [
+    (ServiceError('仕様書の本文が空です。'), '仕様書の本文が空です。'),
+    (ValueError('internal detail'), '処理に失敗しました（ValueError）。入力・設定を確認して再実行してください。'),
+])
+async def test_refinement_reports_download_failure_and_uses_remaining_documents(tmp_path, error, reason):
+    warning = f'q1.md：取得できませんでした。{reason}'
+    store = Store(tmp_path)
+
+    class PartiallyAvailableKB(RefiningKB):
+        async def download(self, candidate):
+            if candidate.document_id == 'q1':
+                raise error
+            assert warning in store.find_run(run.id)[1].progress
+            return await super().download(candidate)
+
+    project = store.create(Project(title='Test', request='変更'))
+    ai = RefiningAI()
+    engine = Workflow(store, Settings(refinement_max_rounds=1), ai, PartiallyAvailableKB())
+    run = await engine.start(project.id, 'extract', 0)
+    await finish(engine)
+    _, result = store.find_run(run.id)
+    assert result.status == 'completed'
+    assert warning in result.extraction_warnings
+    assert 'q2.md：整理の根拠に採用' in result.progress
+    assert all('internal detail' not in entry for entry in result.progress + result.extraction_warnings)
+
+
 async def test_extraction_progress_exposes_draft_and_file_before_refinement_finishes(tmp_path):
     started, release = asyncio.Event(), asyncio.Event()
 

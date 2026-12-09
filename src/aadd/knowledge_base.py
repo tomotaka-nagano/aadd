@@ -26,8 +26,10 @@ def tool_data(result: CallToolResult) -> dict[str, Any]:
     data = result.structuredContent
     if data is None and len(result.content) == 1 and isinstance(result.content[0], TextContent):
         data = json.loads(result.content[0].text)
-    if not isinstance(data, dict) or data.get('error'):
-        raise ServiceError('ナレッジベースのMCP応答が不正、または処理に失敗しました。KBのログを確認してください。')
+    if not isinstance(data, dict):
+        raise ServiceError('ナレッジベースのMCP応答形式が不正です。KBのログを確認してください。')
+    if data.get('error'):
+        raise ServiceError('ナレッジベースが処理エラーを返しました。KBのログを確認してください。')
     return data
 
 
@@ -91,7 +93,10 @@ class KnowledgeBase:
         if not isinstance(content, str):
             raise ServiceError('仕様書の本文が不正です。')
         text = markdown_text(content, encoding)
-        if not text.strip() or len(text) > self.settings.max_document_chars:
-            raise ServiceError('仕様書が空、または文字数上限超過です。')
+        if not text.strip():
+            raise ServiceError('仕様書の本文が空です。')
+        if len(text) > self.settings.max_document_chars:
+            raise ServiceError(f'仕様書の本文が文字数上限を超えています'
+                               f'（{len(text)}文字、上限 {self.settings.max_document_chars}文字）。')
         return Snapshot(document_id=candidate.document_id, file_path=candidate.file_path, text=text,
                         sha256=hashlib.sha256(text.encode()).hexdigest())

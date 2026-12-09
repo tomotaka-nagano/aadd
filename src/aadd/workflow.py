@@ -219,8 +219,9 @@ class Workflow:
             try:
                 async with self.semaphore:
                     document = await self.kb.download(candidate)
-            except (ServiceError, ValueError):
-                await self.refinement_warning(project, run, warnings, f'{candidate.file_path}：取得できませんでした。')
+            except ValueError as error:
+                message = f'{candidate.file_path}：取得できませんでした。{self.error_message(error)}'
+                await self.refinement_warning(project, run, warnings, message)
                 continue
             try:
                 await self.ai.mask_document(document)

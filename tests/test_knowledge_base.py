@@ -95,21 +95,26 @@ async def test_download_rejects_invalid_markdown_encoding(encoding, content):
         await KnowledgeBase(Settings(), transport).download(CANDIDATE)
 
 
-@pytest.mark.parametrize('content', [' \n', MARKDOWN])
-async def test_download_rejects_empty_or_oversized_markdown(content):
+@pytest.mark.parametrize(('content', 'reason'), [
+    (' \n', '仕様書の本文が空です。'),
+    ('abcd', '仕様書の本文が文字数上限を超えています（4文字、上限 3文字）。'),
+])
+async def test_download_rejects_empty_or_oversized_markdown(content, reason):
     transport, _ = protocol_transport({'status': 'success', 'content': content, 'encoding': 'text'})
-    with pytest.raises(ServiceError, match='空、または文字数上限超過'):
+    with pytest.raises(ServiceError, match=reason):
         await KnowledgeBase(Settings(max_document_chars=3), transport).download(CANDIDATE)
 
 
-@pytest.mark.parametrize('data, is_error', [
-    ({'error': 'search failed'}, False), ({'documents': []}, True),
-    ({'status': 'not_found'}, False), ({'status': 'error'}, False),
+@pytest.mark.parametrize('data, is_error, reason', [
+    ({'error': 'internal detail'}, False, 'ナレッジベースが処理エラーを返しました。'),
+    ({'error': 'internal detail'}, True, 'ナレッジベースのMCPツールがエラーを返しました。'),
+    ({'status': 'not_found'}, False, '仕様書の取得に失敗しました。'),
 ])
-async def test_failed_download(data, is_error):
+async def test_failed_download(data, is_error, reason):
     transport, _ = protocol_transport(data, is_error=is_error)
-    with pytest.raises(ServiceError):
+    with pytest.raises(ServiceError, match=reason) as failure:
         await KnowledgeBase(Settings(retry_count=0), transport).download(CANDIDATE)
+    assert 'internal detail' not in str(failure.value)
 
 
 @pytest.mark.parametrize('data', [{'error': 'search failed'}, ['not an object']])

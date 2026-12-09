@@ -221,18 +221,16 @@ function renderChanges() {
 
 function renderExtractionStatus() {
   const last = [...state.project.runs].reverse().find((run) => run.kind === 'extract');
+  const extracting = last?.status === 'running';
+  renderRunStatus('#extraction-run-status', extracting ? last : null);
   renderDraft(last?.extraction_draft);
   renderProgressLog('#extraction-progress', last);
-  const extracting = last?.kind === 'extract' && last.status === 'running';
   const warnings = last?.status === 'completed' ? last.extraction_warnings || [] : [];
   const status = $('#extraction-status');
-  status.hidden = !extracting && !warnings.length && state.project.changes.length > 0;
+  status.hidden = extracting || (!warnings.length && state.project.changes.length > 0);
   status.replaceChildren();
-  if (extracting) {
-    const spinner = icon('loader-circle');
-    spinner.classList.add('spinning');
-    status.append(spinner, node('span', '', stageNames[last.stage] || '変更内容を抽出中'));
-  } else if (warnings.length) {
+  if (extracting) return;
+  if (warnings.length) {
     status.append(node('strong', '', '暫定結果：既存仕様に未確認の点があります。'),
       ...warnings.map((message) => node('p', '', message)));
   } else if (!state.project.changes.length) {
@@ -272,16 +270,24 @@ function renderDraft(changes) {
 }
 
 function renderProgressLog(selector, run) {
-  const section = $(selector);
-  const list = section.querySelector('ul');
+  const details = $(selector);
+  const list = details.querySelector('ul');
   const entries = run?.progress || [];
   const key = run ? `${run.id}:${run.attempt}` : '';
-  if (section.dataset.run !== key || list.children.length > entries.length) {
+  const busy = run?.status === 'running';
+  const newRun = details.dataset.run !== key;
+  if (newRun || list.children.length > entries.length) {
     list.replaceChildren();
-    section.dataset.run = key;
+    details.dataset.run = key;
   }
   for (const entry of entries.slice(list.children.length)) list.prepend(node('li', '', entry));
-  section.hidden = !entries.length;
+  if (newRun || details.dataset.busy !== String(busy)) {
+    details.open = busy;
+    details.dataset.busy = String(busy);
+  }
+  list.hidden = !entries.length;
+  details.querySelector('.progress-waiting').hidden = !busy || Boolean(entries.length);
+  details.hidden = !busy && !entries.length && !run?.extraction_draft && run?.kind !== 'generate';
 }
 
 function collectChanges() {
@@ -362,14 +368,14 @@ function renderResults() {
   select.replaceChildren(...[...runs].reverse().map((item) => new Option(`版 ${item.revision} · ${dateLabel(item.created_at)} · ${statusNames[item.status]}`, item.id)));
   select.hidden = !runs.length;
   if (run) select.value = run.id;
-  $('#progress').hidden = !run;
+  renderRunStatus('#generation-run-status', run);
   renderProgressLog('#generation-progress', run);
   $('#run-issues').replaceChildren();
   $('#proposal-area').hidden = !run || !Object.keys(run.proposals).length;
   $('#result-empty').hidden = Boolean(run && (Object.keys(run.proposals).length || run.status === 'running'));
   $('#candidate-results').replaceChildren();
   if (!run) return;
-  renderProgress(run);
+  renderGenerationCounts(run);
   renderIssues(run);
   const proposals = Object.values(run.proposals);
   const proposalSelect = $('#proposal-select');
@@ -379,14 +385,28 @@ function renderResults() {
   renderCandidates(run);
 }
 
-function renderProgress(run) {
-  const progress = $('#progress');
-  const heading = node('div', `progress-heading ${run.status}`);
-  heading.append(icon(run.status === 'running' ? 'loader-circle' : run.status === 'completed' ? 'circle-check' : 'circle-alert'));
-  heading.append(node('span', '', run.status === 'running' ? stageNames[run.stage] || '処理中' : statusNames[run.status]));
+function renderRunStatus(selector, run) {
+  const status = $(selector);
+  status.hidden = !run;
+  if (!run) {
+    status.replaceChildren();
+    delete status.dataset.status;
+    return;
+  }
+  const busy = run.status === 'running';
+  if (status.dataset.status !== run.status) {
+    status.dataset.status = run.status;
+    const indicator = busy ? node('span', 'spinner') : icon(run.status === 'completed' ? 'circle-check' : 'circle-alert');
+    indicator.setAttribute('aria-hidden', 'true');
+    status.replaceChildren(indicator, node('span'));
+  }
+  const label = busy ? stageNames[run.stage] || statusNames.running : statusNames[run.status];
+  if (status.lastElementChild.textContent !== label) status.lastElementChild.textContent = label;
+}
+
+function renderGenerationCounts(run) {
   const count = Object.values(run.assessments).reduce((total, items) => total + Object.keys(items).length, 0);
-  const counts = `${run.changes.length} 変更 / ${count} 件の判断 / ${Object.keys(run.proposals).length} 件の修正案`;
-  progress.replaceChildren(heading, node('div', 'progress-counts', counts));
+  $('#generation-counts').textContent = `${run.changes.length} 変更 / ${count} 件の判断 / ${Object.keys(run.proposals).length} 件の修正案`;
 }
 
 function renderIssues(run) {

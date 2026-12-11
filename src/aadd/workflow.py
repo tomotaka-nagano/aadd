@@ -370,9 +370,13 @@ class Workflow:
     async def propose(self, project: Project, run: Run, document_id: str, changes) -> None:
         document = run.documents[document_id]
         run.stage = 'generating'
-        await self.document_step(project, run, document_id, f'修正案を生成中 (LLM への問い合わせ: {document.file_path})')
+
+        async def progress(message: str) -> None:
+            await self.document_step(project, run, document_id, f'修正案を生成中：{message} ({document.file_path})')
+
+        await progress('生成を準備中')
         try:
-            generated = await self.ai.generate(changes, document)
+            generated = await self.ai.generate(changes, document, progress=progress)
             expected = {change.id for change in changes}
             if set(generated.change_ids) != expected or len(generated.change_ids) != len(expected):
                 raise ServiceError('修正案の変更IDに欠落・重複があります。')

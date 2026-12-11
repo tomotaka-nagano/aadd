@@ -1,3 +1,4 @@
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -361,6 +362,61 @@ async def test_generate_masks_specification_and_restores_full_markdown(monkeypat
     document_input = [body for path, body in requests if path == '/mask'][1]
     assert document_input['upload_name'] == '停止制御.v2.md'
     assert document_input['upload'] == secret.encode('utf-8')
+
+
+@pytest.mark.parametrize('retry', [False, True])
+async def test_generation_reports_actual_stages_including_lock_wait_and_retry(monkeypatch, retry):
+    ai = AI(Settings(retry_count=int(retry)))
+    stages, requests = [], []
+    waiting = asyncio.Event()
+
+    async def progress(message):
+        stages.append(int(message[0]))
+        if stages == [1]:
+            waiting.set()
+
+    def handler(request):
+        assert stages[-1] == (3 if request.url.path == '/mask' else 6)
+        requests.append(request.url.path)
+        body = read_redactor_request(request)
+        if request.url.path == '/mask':
+            return httpx.Response(200, json={
+                'masked_parts': [{'id': part['id'], 'masked_text': part['text']} for part in body['parts']],
+                'mapping': [],
+            })
+        return httpx.Response(200, json={'restored_text': body['text']})
+
+    async def complete(*args, **kwargs):
+        assert stages[-1] == 4
+        if retry and stages.count(4) == 1:
+            raise ConnectionError('temporary failure')
+        return SimpleNamespace(content={'modified': '# 新仕様', 'summary': '変更', 'change_ids': ['c']})
+
+    def parse(response, schema):
+        assert stages[-1] == 5
+        return parse_response(response, schema)
+
+    async def budget(*args):
+        assert stages[-1] in {2, 3}
+
+    ai.redactor = Redactor(ai.settings, httpx.MockTransport(handler))
+    client = SimpleNamespace(chat=SimpleNamespace(create=complete))
+    monkeypatch.setattr(ai, 'client', AsyncMock(return_value=client))
+    monkeypatch.setattr(ai, 'budget', AsyncMock(side_effect=budget))
+    monkeypatch.setattr('aadd.ai.parse_response', parse)
+    document = Snapshot(document_id='a', file_path='a.md', text='# 旧仕様', sha256='hash')
+    await ai.chat_lock.acquire()
+    task = asyncio.create_task(ai.generate([Change(id='c', summary='変更')], document, progress=progress))
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=5)
+        assert stages == [1] and not requests and not task.done()
+    finally:
+        ai.chat_lock.release()
+        result = await asyncio.wait_for(task, timeout=5)
+    assert result.modified == '# 新仕様'
+    assert stages == [1, 2, 3, *([4] if retry else []), 4, 5, 6]
+    assert requests[:2] == ['/mask', '/mask']
+    assert all(path == '/unmask' for path in requests[2:])
 
 
 async def test_decision_masks_inputs_without_unmasking(monkeypatch):

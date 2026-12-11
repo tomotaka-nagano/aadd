@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -213,12 +213,20 @@ class AI:
                                             decision=False)
 
     async def structured(self, data, schema: type[BaseModel], instruction: str, *, document: Snapshot | None = None,
-                         evidence: list[tuple[str, Snapshot, str]] | None = None):
+                         evidence: list[tuple[str, Snapshot, str]] | None = None,
+                         progress: Callable[[str], Awaitable[None]] | None = None):
+        async def report(message: str) -> None:
+            if progress is not None:
+                await progress(message)
+
+        await report('1/6 生成処理のロック待ち')
         async with self.chat_lock:
+            await report('2/6 生成モデル・入力トークン数を確認中')
             client = await self.client(self.settings.generation_model)
             schema_text = encode_data(schema.model_json_schema())
             original = {**data, 'specification': document.text} if document else data
             await self.budget(encode_data(original) + instruction + schema_text, client)
+            await report('3/6 入力・仕様書をマスク中')
             if evidence is not None:
                 message, instruction, mapping, references = await self.refinement_input(
                     data, instruction, evidence, client, schema_text)
@@ -228,9 +236,12 @@ class AI:
             await self.budget(message + instruction + schema_text, client)
 
             async def operation():
+                await report('4/6 LLM に問い合わせ中（修正後の仕様書全文を生成）')
                 response = await self.model_call(
                     lambda: client.chat.create(message, system_prompt=instruction, response_format=schema))
+                await report('5/6 LLM の応答を解析中')
                 parsed = parse_response(response, schema)
+                await report('6/6 生成結果のマスクを解除中')
                 restored = await self.redactor.unmask(parsed.model_dump(mode='json'), mapping)
                 result = schema.model_validate(restored)
                 if isinstance(result, Refinement):
@@ -391,6 +402,7 @@ class AI:
 
         return await call_service(operation, self.settings, 'Decision-1の判断')
 
-    async def generate(self, changes: list[Change], document: Snapshot) -> Generated:
+    async def generate(self, changes: list[Change], document: Snapshot, *,
+                       progress: Callable[[str], Awaitable[None]] | None = None) -> Generated:
         return await self.structured({'changes': [change.model_dump() for change in changes]}, Generated, GENERATE,
-                                     document=document)
+                                     document=document, progress=progress)

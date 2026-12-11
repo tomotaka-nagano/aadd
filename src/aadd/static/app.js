@@ -10,7 +10,7 @@ const stageNames = { queued: '開始待ち', preparing_extraction: '変更要求
   checking_search_query: '既存仕様の検索語をマスク確認中', searching_requirements: 'ナレッジベースで既存仕様を検索中',
   fetching_requirements: 'ナレッジベースから既存仕様を取得・マスク中',
   refining_requirements: '既存仕様に照らして変更内容を整理中 (LLM への問い合わせ)',
-  assessing: '修正必要性を判断中', generating: '修正案を生成中 (LLM への問い合わせ)',
+  assessing: '修正必要性を判断中', generating: '修正案を生成中',
   finished: '完了', awaiting_confirmation: '確認待ち' };
 
 function node(tag, className = '', text = '') {

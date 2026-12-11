@@ -38,7 +38,7 @@ class FakeAI:
             raise RuntimeError('unavailable')
         return Assessment(score=0.9 if document.document_id == 'a' else 0.6, model='decision')
 
-    async def generate(self, changes, document):
+    async def generate(self, changes, document, *, progress=None):
         self.generated.append([change.id for change in changes])
         return Generated(modified='# 仕様\n2秒\n', summary='時間変更', change_ids=[change.id for change in changes])
 
@@ -347,7 +347,7 @@ async def test_generation_progress_exposes_pending_and_completed_assessments(tmp
                for entry in completed.progress)
     assert any('a.md を選定。必要性の最高値 0.9 がしきい値 0.6 を超えたため、追加探索せず' in entry
                for entry in completed.progress)
-    assert completed.progress[-1] == '修正案を生成中 (LLM への問い合わせ: a.md)'
+    assert completed.progress[-1] == '修正案を生成中：生成を準備中 (a.md)'
 
 
 async def test_generation_progress_distinguishes_concurrent_download_and_assessment(tmp_path):
@@ -387,6 +387,36 @@ async def test_generation_progress_distinguishes_concurrent_download_and_assessm
         release.set()
         await finish(engine)
     assert store.find_run(run.id)[1].status == 'completed'
+
+
+@pytest.mark.parametrize('fail', [False, True])
+async def test_generation_substeps_are_saved_while_running_and_cleared_on_exit(tmp_path, fail):
+    class ProgressAI(FakeAI):
+        async def generate(self, changes, document, *, progress=None):
+            for step in range(1, 7):
+                message = f'{step}/6 工程'
+                await progress(message)
+                active = store.find_run(run.id)[1]
+                expected = f'修正案を生成中：{message} (a.md)'
+                assert active.status == 'running' and active.stage == 'generating'
+                assert active.active_steps == {'a': expected}
+                assert active.progress[-1] == expected
+                if fail and step == 4:
+                    raise ServiceError('生成APIとの通信に失敗しました。')
+            return await super().generate(changes, document, progress=progress)
+
+    store = Store(tmp_path)
+    project = store.create(Project(title='Test', request='変更', changes=[Change(summary='時間変更')]))
+    engine = Workflow(store, Settings(), ProgressAI(), FakeKB())
+    run = await engine.start(project.id, 'generate', 0)
+    await finish(engine)
+    completed = store.find_run(run.id)[1]
+    assert completed.status == ('review' if fail else 'completed')
+    assert not completed.active_steps
+    assert bool(completed.proposals) is not fail
+    assert completed.progress[-1] == f'修正案を生成中：{4 if fail else 6}/6 工程 (a.md)'
+    if fail:
+        assert any('生成APIとの通信に失敗しました。' in issue for issue in completed.issues)
 
 
 def test_tie_break_and_unnecessary():
@@ -463,7 +493,7 @@ async def test_retry_regenerates_proposal_when_new_change_joins_document(tmp_pat
 @pytest.mark.parametrize('mode', ['unchanged', 'missing_id', 'duplicate_id'])
 async def test_invalid_proposal_requires_review(tmp_path, mode):
     class InvalidAI(FakeAI):
-        async def generate(self, changes, document):
+        async def generate(self, changes, document, *, progress=None):
             ids = [change.id for change in changes]
             modified = document.text if mode == 'unchanged' else '# changed'
             ids = ['wrong'] if mode == 'missing_id' else ids * 2 if mode == 'duplicate_id' else ids

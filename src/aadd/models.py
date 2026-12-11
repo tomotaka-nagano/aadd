@@ -100,6 +100,8 @@ class Generated(BaseModel):
 
 
 class DocumentEdit(BaseModel):
+    start_line: int = Field(ge=1, strict=True)
+    end_line: int = Field(ge=1, strict=True)
     old_text: str = Field(min_length=1)
     new_text: str
 

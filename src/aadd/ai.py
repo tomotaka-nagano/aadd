@@ -15,9 +15,11 @@ import tiktoken
 from typesafe_sdk import Noul, NoulAnswer
 
 from aadd.config import Settings
+from aadd.document_edits import EditRange, NumberedSpecification, SourceMapError
+from aadd.document_edits import apply_edits, line_offsets, source_offsets
 from aadd.external import ServiceError, call_service
 from aadd.models import Assessment, Change, Extraction, ExtractionPlan, Generated, MaskPreview, Project, Refinement
-from aadd.models import DocumentEdit, GeneratedEdits, PartialGeneratedEdits, Snapshot, SpecificationSearch
+from aadd.models import GeneratedEdits, PartialGeneratedEdits, Snapshot, SpecificationSearch
 from aadd.redactor import MaskResult, Redactor, merge_masks, replace_strings, strings
 from aadd.usage import rate, run_usage
 
@@ -55,9 +57,10 @@ REFINE = (
 )
 GENERATE = (
     SYSTEM + '指定された全変更を元Markdownに反映するための修正箇所のみをeditsに返してください。'
-    '全文や変更のない部分は出力しないでください。各修正のold_textには元Markdownの連続する記述を'
-    '空白・改行・伏せ字を含め正確にコピーし、new_textにはその箇所の修正後の記述を返してください。'
-    'old_textは元Markdown内で一意になる最小限の前後文脈を含め、修正箇所同士を重複させないでください。'
+    '各行の「行番号 | 」は位置情報です。start_lineとend_lineに修正箇所の先頭・末尾の表示行番号を返してください。'
+    'old_textには該当する連続した原文を空白・改行・伏せ字を含め正確にコピーし、new_textには修正文を返してください。'
+    'old_textとnew_textに行番号の接頭辞を入れないでください。全文や不要な箇所は出力せず、修正範囲の重複も禁止です。'
+    '同じ記述がある場合は見出しや前後の文脈で対象を特定し、必要ならその文脈をold_textとnew_textに含めて保持してください。'
     'すべてのold_textは修正前の元Markdownを参照してください。追加は既存記述を文脈として含めて置換し、'
     '削除はnew_textを空文字にしてください。未指定部分、見出し構造、表、リンクを保持してください。summaryに修正要約、'
     'change_idsに適用した変更のIDをそのまま全件返してください。'
@@ -140,6 +143,8 @@ def split_midpoint(text: str, protected: re.Pattern[str] | None) -> int:
     midpoint = len(text) // 2
     newline = text.rfind('\n', len(text) // 4, midpoint)
     split = newline + 1 if newline >= 0 else midpoint
+    if text[split - 1:split + 1] == '\r\n':
+        split += 1 if split + 1 < len(text) else -1
     if protected is not None:
         for match in protected.finditer(text):
             if match.start() >= split:
@@ -162,14 +167,16 @@ def document_partitions(text: str, level: int, protected: re.Pattern[str] | None
     yield 7, text[split:]
 
 
-async def document_parts(text: str, fits: Callable[[str], Awaitable[bool]], *,
-                         protected: re.Pattern[str] | None = None, level: int = 1) -> AsyncIterator[str]:
-    if await fits(text):
-        yield text
+async def document_parts(text: str, fits: Callable[[str, int], Awaitable[bool]], *,
+                         protected: re.Pattern[str] | None = None, level: int = 1,
+                         offset: int = 0) -> AsyncIterator[tuple[str, int]]:
+    if await fits(text, offset):
+        yield text, offset
         return
     for child_level, part in document_partitions(text, level, protected):
-        async for fitted in document_parts(part, fits, protected=protected, level=child_level):
+        async for fitted in document_parts(part, fits, protected=protected, level=child_level, offset=offset):
             yield fitted
+        offset += len(part)
 
 
 def mask_labels(mapping: list[dict[str, JsonValue]]) -> re.Pattern[str] | None:
@@ -181,26 +188,6 @@ def parse_response(response, schema: type[Response]) -> Response:
     if isinstance(response.content, str):
         return schema.model_validate_json(response.content)
     return schema.model_validate(response.content)
-
-
-def edit_range(text: str, edit: DocumentEdit) -> tuple[int, int, str]:
-    start = text.find(edit.old_text)
-    if start < 0:
-        raise ServiceError('修正箇所の原文が仕様書と一致しません。修正案を再生成してください。')
-    if text.find(edit.old_text, start + 1) >= 0:
-        raise ServiceError('修正箇所の原文が仕様書内で一意ではありません。修正案を再生成してください。')
-    if edit.old_text == edit.new_text:
-        raise ServiceError('変更のない修正箇所が含まれています。修正案を再生成してください。')
-    return start, start + len(edit.old_text), edit.new_text
-
-
-def apply_edits(text: str, edits: list[DocumentEdit]) -> str:
-    ranges = sorted(edit_range(text, edit) for edit in edits)
-    if any(left[1] > right[0] for left, right in zip(ranges, ranges[1:])):
-        raise ServiceError('修正箇所が重複しています。修正案を再生成してください。')
-    for start, end, replacement in reversed(ranges):
-        text = text[:start] + replacement + text[end:]
-    return text
 
 
 def combine_edits(results: list[PartialGeneratedEdits], change_ids: list[str]) -> GeneratedEdits:
@@ -318,27 +305,25 @@ class AI:
                 mapping = masked.mapping
                 references = {}
             await self.budget(message + instruction + schema_text, client)
-            return await self.complete(client, message, instruction, schema, mapping,
-                                       validate=lambda result: self.resolve_evidence(result, references)
-                                       if isinstance(result, Refinement) else None)
+            _, result = await self.complete(client, message, instruction, schema, mapping,
+                                            validate=lambda result: self.resolve_evidence(result, references)
+                                            if isinstance(result, Refinement) else None)
+            return result
 
     async def complete(self, client: AsyncClient, message: str, instruction: str, schema: type[Response],
                        mapping: list[dict[str, JsonValue]], *, progress: Progress | None = None, label: str = '',
-                       validate: Callable[[Response], object] | None = None, part: str | None = None) -> Response:
+                       validate: Callable[[Response], object] | None = None) -> tuple[Response, Response]:
         async def operation():
             await report_progress(progress, '4/6 LLM に問い合わせ中（修正箇所のみを生成）' + label)
             response = await self.model_call(
                 lambda: client.chat.create(message, system_prompt=instruction, response_format=schema))
             await report_progress(progress, '5/6 LLM の応答を解析中' + label)
             parsed = parse_response(response, schema)
-            if part is not None and isinstance(parsed, PartialGeneratedEdits):
-                for edit in parsed.edits:
-                    edit_range(part, edit)
             await report_progress(progress, '6/6 生成結果のマスクを解除中' + label)
             restored = schema.model_validate(await self.redactor.unmask(parsed.model_dump(mode='json'), mapping))
             if validate is not None:
                 validate(restored)
-            return restored
+            return parsed, restored
 
         return await call_service(operation, self.settings, '生成AIの処理')
 
@@ -364,14 +349,32 @@ class AI:
                 cache.results[key] = await mask()
             return cache.results[key]
 
-    async def document_input(self, data: dict, instruction: str, document: Snapshot):
-        context = await self.redactor.mask([*strings(data), instruction])
-        spec = await self.mask_document(document)
-        context, spec = merge_masks([context, spec])
+    @staticmethod
+    def document_payload(data: dict, context: MaskResult, document_mask: MaskResult
+                         ) -> tuple[dict[str, JsonValue], str, str, list[dict[str, JsonValue]]]:
+        context, spec = merge_masks([context, document_mask])
         texts = [part.masked_text for part in context.masked_parts]
         payload = replace_strings(data, iter(texts[:-1]))
-        payload['specification'] = spec.masked_parts[0].masked_text
-        return payload, texts[-1], context.mapping + spec.mapping
+        if not isinstance(payload, dict):
+            raise ServiceError('仕様書のマスク済み入力の形式が不正です。')
+        return payload, spec.masked_parts[0].masked_text, texts[-1], context.mapping + spec.mapping
+
+    def numbered_payload(self, data: dict, context: MaskResult, document_mask: MaskResult, original: str):
+        payload, text, instruction, mapping = self.document_payload(data, context, document_mask)
+        labels = mask_labels(mapping)
+        offsets = source_offsets(original, text, mapping, document_mask.mapping, labels)
+        spec = NumberedSpecification(original, offsets, line_offsets(original))
+        return payload, instruction, mapping, text, spec, labels
+
+    async def generation_input(self, data: dict, document: Snapshot):
+        context = await self.redactor.mask([*strings(data), GENERATE])
+        masked = await self.mask_document(document)
+        try:
+            return self.numbered_payload(data, context, masked, document.text)
+        except SourceMapError:
+            # ファイル取込みやキャッシュの本文は整形されるため、位置が合わなければ原文をテキストとしてマスクする。
+            masked = await self.redactor.mask([document.text])
+            return self.numbered_payload(data, context, masked, document.text)
 
     async def refinement_input(self, data, instruction, evidence, client, schema_text):
         context = await self.redactor.mask([*strings(data), instruction])
@@ -446,17 +449,18 @@ class AI:
 
     async def assess(self, change: Change, document: Snapshot) -> Assessment:
         client = await self.client(self.settings.decision_model)
-        data, question, _ = await self.document_input({'change': change.model_dump()}, QUESTION, document)
-        text = data.pop('specification')
-        await self.budget(encode_data({**data, 'specification': ''}) + question, client, output=False)
+        data = {'change': change.model_dump()}
+        context = await self.redactor.mask([*strings(data), QUESTION])
+        payload, text, question, _ = self.document_payload(data, context, await self.mask_document(document))
+        await self.budget(encode_data({**payload, 'specification': ''}) + question, client, output=False)
 
         def state(part: str) -> str:
-            return encode_data({**data, 'specification': part})
+            return encode_data({**payload, 'specification': part})
 
-        async def fits(part: str) -> bool:
+        async def fits(part: str, _: int) -> bool:
             return await self.fits(state(part) + question, client, output=False)
 
-        states = [state(part) async for part in document_parts(text, fits)]
+        states = [state(part) async for part, _ in document_parts(text, fits)]
         scores = [await self.assess_state(item, question, client) for item in states]
         return max(scores, key=lambda assessment: assessment.score)
 
@@ -473,38 +477,45 @@ class AI:
                        progress: Progress | None = None) -> Generated:
         await report_progress(progress, '1/6 生成処理のロック待ち')
         async with self.chat_lock:
-            result = await self.generate_edits(changes, document, progress)
+            result, ranges = await self.generate_edits(changes, document, progress)
         await report_progress(progress, '6/6 修正箇所を検証・適用中')
-        return Generated(modified=apply_edits(document.text, result.edits), summary=result.summary,
+        return Generated(modified=apply_edits(document.text, ranges), summary=result.summary,
                          change_ids=result.change_ids)
 
     async def generate_edits(self, changes: list[Change], document: Snapshot,
-                             progress: Progress | None) -> GeneratedEdits:
+                             progress: Progress | None) -> tuple[GeneratedEdits, list[EditRange]]:
         await report_progress(progress, '2/6 生成モデルを確認中')
         client = await self.client(self.settings.generation_model)
         data = {'changes': [change.model_dump() for change in changes]}
         await report_progress(progress, '3/6 入力・仕様書のマスクとトークン数の確認中')
-        payload, instruction, mapping = await self.document_input(data, GENERATE, document)
-        message = encode_data(payload)
+        payload, instruction, mapping, text, spec, labels = await self.generation_input(data, document)
+        message = encode_data({**payload, 'specification': spec.render(text, 0)})
         suffix = instruction + encode_data(GeneratedEdits.model_json_schema())
         if await self.fits(message + suffix, client):
-            return await self.complete(client, message, instruction, GeneratedEdits, mapping, progress=progress)
-        results = await self.generate_parts(client, payload, instruction, mapping, progress)
-        return combine_edits(results, [change.id for change in changes])
+            parsed, result = await self.complete(client, message, instruction, GeneratedEdits, mapping,
+                                                 progress=progress)
+            return result, spec.locate(text, 0, parsed.edits, result.edits)
+        results, ranges = await self.generate_parts(client, payload, instruction, mapping, progress, text, spec, labels)
+        return combine_edits(results, [change.id for change in changes]), ranges
 
     async def generate_parts(self, client: AsyncClient, payload: dict, instruction: str,
-                             mapping: list[dict[str, JsonValue]],
-                             progress: Progress | None) -> list[PartialGeneratedEdits]:
-        def message(part: str) -> str:
-            return encode_data({**payload, 'specification': part, 'partial': True})
+                             mapping: list[dict[str, JsonValue]], progress: Progress | None,
+                             text: str, spec: NumberedSpecification, labels: re.Pattern[str] | None
+                             ) -> tuple[list[PartialGeneratedEdits], list[EditRange]]:
+        def message(part: str, offset: int) -> str:
+            return encode_data({**payload, 'specification': spec.render(part, offset), 'partial': True})
 
         suffix = instruction + encode_data(PartialGeneratedEdits.model_json_schema())
 
-        async def fits(part: str) -> bool:
-            return await self.fits(message(part) + suffix, client)
+        async def fits(part: str, offset: int) -> bool:
+            return await self.fits(message(part, offset) + suffix, client)
 
-        await self.budget(message('') + suffix, client)
-        parts = [part async for part in document_parts(payload['specification'], fits, protected=mask_labels(mapping))]
-        return [await self.complete(client, message(part), instruction, PartialGeneratedEdits, mapping,
-                                    progress=progress, label=f'（パート {index}/{len(parts)}）', part=part)
-                for index, part in enumerate(parts, 1)]
+        await self.budget(message('', 0) + suffix, client)
+        parts = [part async for part in document_parts(text, fits, protected=labels)]
+        results, ranges = [], []
+        for index, (part, offset) in enumerate(parts, 1):
+            parsed, result = await self.complete(client, message(part, offset), instruction, PartialGeneratedEdits,
+                                                 mapping, progress=progress, label=f'（パート {index}/{len(parts)}）')
+            results.append(result)
+            ranges.extend(spec.locate(part, offset, parsed.edits, result.edits))
+        return results, ranges

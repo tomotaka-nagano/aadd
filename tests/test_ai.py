@@ -9,8 +9,9 @@ import httpx
 import pytest
 from typesafe_sdk import Noul, NoulAnswer
 
-from aadd.ai import AI, DocumentMasks, PLAN_EXTRACT, apply_edits, document_masks, necessity, parse_response, tokenizer
+from aadd.ai import AI, DocumentMasks, PLAN_EXTRACT, document_masks, necessity, parse_response, tokenizer
 from aadd.config import Settings, load_settings
+from aadd.document_edits import NumberedSpecification, apply_edits, line_offsets
 from aadd.external import ServiceError
 from aadd.models import Attachment, Change, Extraction, ExtractionPlan, Project, Snapshot
 from aadd.models import DocumentEdit, GeneratedEdits, SpecificationSearch
@@ -25,6 +26,14 @@ def read_redactor_request(request):
     manifest, file = read_markdown_upload(request)
     return {**manifest, 'upload': file, 'upload_name': manifest['parts'][0]['file']['filename'],
             'parts': [{'id': '0', 'text': file.decode('utf-8')}]}
+
+
+def proposal_edit(old, new, start=1, end=None):
+    return {'start_line': start, 'end_line': start if end is None else end, 'old_text': old, 'new_text': new}
+
+
+def unnumber(text):
+    return ''.join(line.split(' | ', 1)[1] for line in text.splitlines(keepends=True))
 
 
 @pytest.fixture(autouse=True)
@@ -347,7 +356,7 @@ async def test_generate_masks_specification_and_restores_full_markdown(monkeypat
     requests = use_sensitive_redactor(ai, secret)
     change = Change(id='c1', summary=secret + 'を変更', before=secret, after=secret + 'の新仕様')
     method = AsyncMock(return_value=SimpleNamespace(content={
-        'edits': [{'old_text': '[社1]', 'new_text': '# [社1]\n\n新仕様'}],
+        'edits': [proposal_edit('[社1]', '# [社1]\n\n新仕様')],
         'summary': '[社1]の変更', 'change_ids': ['c1'],
     }))
     client = SimpleNamespace(context_window=128000, max_output_tokens=16000, chat=SimpleNamespace(create=method))
@@ -355,7 +364,8 @@ async def test_generate_masks_specification_and_restores_full_markdown(monkeypat
     document = Snapshot(document_id='a', file_path='仕様/停止制御.v2.xlsx', text=secret, sha256='hash')
     result = await ai.generate([change], document)
     data = json.loads(method.call_args.args[0])
-    assert data['specification'] == data['changes'][0]['before'] == '[社1]'
+    assert data['specification'] == '1 | [社1]'
+    assert data['changes'][0]['before'] == '[社1]'
     assert secret not in str(method.call_args)
     assert result.modified == '# 秘密社\n\n新仕様'
     assert result.summary == '秘密社の変更'
@@ -365,10 +375,69 @@ async def test_generate_masks_specification_and_restores_full_markdown(monkeypat
     assert document_input['upload'] == secret.encode('utf-8')
 
 
+@pytest.mark.parametrize('padding', ['', ' 状態' * 1800 + '\r\n'])
+async def test_generation_changes_only_the_specified_occurrence(monkeypatch, padding):
+    ai = AI(Settings(max_input_tokens=1100, retry_count=0))
+    line = '停止時間は1秒。'
+    original = f'# 通常停止\r\n{line}\r\n{padding}# 異常停止\r\n{line}\r\n'
+    target = 5 if padding else 4
+
+    async def complete(message, **kwargs):
+        specification = json.loads(message)['specification']
+        if f'{target} | {line}' in specification:
+            return SimpleNamespace(content={'edits': [proposal_edit(line, '停止時間は2秒。', target)],
+                                            'summary': '異常停止を変更', 'change_ids': ['c']})
+        return SimpleNamespace(content={'edits': [], 'summary': '', 'change_ids': []})
+
+    client = SimpleNamespace(context_window=128000, max_output_tokens=1024, chat=SimpleNamespace(create=complete))
+    monkeypatch.setattr(ai, 'client', AsyncMock(return_value=client))
+    document = Snapshot(document_id='d', file_path='a.md', text=original, sha256='hash')
+    result = await ai.generate([Change(id='c', summary='異常停止を変更')], document)
+    assert result.modified == f'# 通常停止\r\n{line}\r\n{padding}# 異常停止\r\n停止時間は2秒。\r\n'
+
+
+async def test_generation_recovers_original_line_positions_when_file_mask_reformats_markdown(monkeypatch):
+    ai = AI(Settings())
+    secret = '秘密\r\n部署'
+    original = f'# 仕様\r\n{secret}\r\n停止時間は1秒。\r\n備考: なし\r\n'
+    calls = []
+
+    def handler(request):
+        body = read_redactor_request(request)
+        if request.url.path == '/unmask':
+            return httpx.Response(200, json={'restored_text': body['text'].replace('[社1]', secret)})
+        texts = [part['text'] for part in body['parts']]
+        calls.append(texts)
+        if body.get('upload_name'):
+            texts = ['# 仕様\n\n停止時間は1秒。\n']
+        mapping = []
+        if secret in texts[0]:
+            start = texts[0].index(secret)
+            mapping = [{'placeholder': '[社1]', 'canonical': secret,
+                        'occurrences': [{'part': '0', 'span': [start, start + len(secret)]}]}]
+        return httpx.Response(200, json={'masked_parts': [
+            {'id': str(index), 'masked_text': text.replace(secret, '[社1]')} for index, text in enumerate(texts)
+        ], 'mapping': mapping})
+
+    async def complete(message, **kwargs):
+        assert json.loads(message)['specification'] == '1 | # 仕様\r\n2 | [社1]\r\n4 | 停止時間は1秒。\r\n5 | 備考: なし\r\n'
+        edit = proposal_edit('停止時間は1秒。\r\n備考: なし', '停止時間は2秒。\r\n備考: 確認済み', 4, 5)
+        return SimpleNamespace(content={'edits': [edit],
+                                        'summary': '仕様変更', 'change_ids': ['c']})
+
+    ai.redactor = Redactor(ai.settings, httpx.MockTransport(handler))
+    client = SimpleNamespace(context_window=128000, max_output_tokens=1024, chat=SimpleNamespace(create=complete))
+    monkeypatch.setattr(ai, 'client', AsyncMock(return_value=client))
+    document = Snapshot(document_id='d', file_path='a.md', text=original, sha256='hash')
+    result = await ai.generate([Change(id='c', summary='停止変更')], document)
+    assert calls[-2:] == [[original], [original]]
+    assert result.modified == original.replace('1秒', '2秒').replace('なし', '確認済み')
+
+
 async def test_large_document_generation_outputs_only_edits_and_preserves_untouched_text(monkeypatch):
     ai = AI(Settings())
     original = '# 仕様\r\n' + ' x' * 30000 + '\r\n停止時間は1秒。\r\n末尾\r\n'
-    content = {'edits': [{'old_text': '停止時間は1秒。', 'new_text': '停止時間は2秒。'}],
+    content = {'edits': [proposal_edit('停止時間は1秒。', '停止時間は2秒。', 3)],
                'summary': '停止時間変更', 'change_ids': ['c']}
     method = AsyncMock(return_value=SimpleNamespace(content=content))
     client = SimpleNamespace(context_window=128000, max_output_tokens=1024, chat=SimpleNamespace(create=method))
@@ -378,14 +447,14 @@ async def test_large_document_generation_outputs_only_edits_and_preserves_untouc
     assert len(tokenizer().encode(original)) >= 30000
     assert len(tokenizer().encode(json.dumps(content, ensure_ascii=False))) < client.max_output_tokens
     assert method.call_args.kwargs['response_format'] is GeneratedEdits
-    assert json.loads(method.call_args.args[0])['specification'] == original
+    assert unnumber(json.loads(method.call_args.args[0])['specification']) == original
     assert result.modified == original.replace('停止時間は1秒。', '停止時間は2秒。')
     assert result.change_ids == ['c']
 
 
 @pytest.mark.parametrize('limited_by', ['setting', 'context'])
 async def test_generation_splits_oversized_input_and_combines_edits(monkeypatch, limited_by):
-    limit = 900
+    limit = 1100
     ai = AI(Settings(max_input_tokens=limit if limited_by == 'setting' else 50000))
     sections = ['# はじめに\r\n変更なし。\r\n', '## 停止\r\n停止時間は1秒。\r\n' + ' 状態' * 1800 + '\r\n',
                 '## 再開\r\n再開時間は3秒。\r\n']
@@ -399,11 +468,12 @@ async def test_generation_splits_oversized_input_and_combines_edits(monkeypatch,
         data = json.loads(message)
         assert data['partial'] is True
         assert [change['id'] for change in data['changes']] == ['a', 'b']
-        text = data['specification']
+        text = unnumber(data['specification'])
         chunks.append(text)
-        for key, old, new in [('a', '停止時間は1秒。', '停止時間は2秒。'), ('b', '再開時間は3秒。', '再開時間は4秒。')]:
+        for key, row, old, new in [('a', 4, '停止時間は1秒。', '停止時間は2秒。'),
+                                   ('b', 7, '再開時間は3秒。', '再開時間は4秒。')]:
             if old in text:
-                return SimpleNamespace(content={'edits': [{'old_text': old, 'new_text': new}],
+                return SimpleNamespace(content={'edits': [proposal_edit(old, new, row)],
                                                 'summary': f'{key}の変更', 'change_ids': [key]})
         return SimpleNamespace(content={'edits': [], 'summary': '', 'change_ids': []})
 
@@ -421,7 +491,7 @@ async def test_generation_splits_oversized_input_and_combines_edits(monkeypatch,
 
 
 async def test_generation_keeps_mask_placeholder_intact_at_split(monkeypatch):
-    ai = AI(Settings(max_input_tokens=900))
+    ai = AI(Settings(max_input_tokens=1100))
     secret = '秘密社'
     requests = use_sensitive_redactor(ai, secret)
     original = ' 状態' * 1000 + secret + ' 状態' * 1000
@@ -429,10 +499,10 @@ async def test_generation_keeps_mask_placeholder_intact_at_split(monkeypatch):
 
     async def complete(message, **kwargs):
         assert secret not in message
-        part = json.loads(message)['specification']
+        part = unnumber(json.loads(message)['specification'])
         parts.append(part)
         if '[社1]' in part:
-            return SimpleNamespace(content={'edits': [{'old_text': '[社1]', 'new_text': '[社1]の新仕様'}],
+            return SimpleNamespace(content={'edits': [proposal_edit('[社1]', '[社1]の新仕様')],
                                             'summary': '[社1]の変更', 'change_ids': ['c']})
         return SimpleNamespace(content={'edits': [], 'summary': '', 'change_ids': []})
 
@@ -446,14 +516,14 @@ async def test_generation_keeps_mask_placeholder_intact_at_split(monkeypatch):
     assert [path for path, _ in requests].count('/mask') == 2
 
 
-@pytest.mark.parametrize(('anchor', 'error'), [('alpha', '反映できなかった'), ('beta', '一致しません')])
-async def test_generation_rejects_incomplete_or_out_of_part_edits(monkeypatch, anchor, error):
-    ai = AI(Settings(max_input_tokens=900, retry_count=0))
+@pytest.mark.parametrize(('anchor', 'row', 'error'), [('alpha', 1, '反映できなかった'), ('beta', 3, '範囲外')])
+async def test_generation_rejects_incomplete_or_out_of_part_edits(monkeypatch, anchor, row, error):
+    ai = AI(Settings(max_input_tokens=1100, retry_count=0))
     original = '# alpha\n' + ' 状態' * 1200 + '\n# beta\n'
 
     async def complete(message, **kwargs):
         if '# alpha' in json.loads(message)['specification']:
-            return SimpleNamespace(content={'edits': [{'old_text': anchor, 'new_text': 'new'}],
+            return SimpleNamespace(content={'edits': [proposal_edit(anchor, 'new', row)],
                                             'summary': '変更', 'change_ids': ['a']})
         return SimpleNamespace(content={'edits': [], 'summary': '', 'change_ids': []})
 
@@ -467,24 +537,28 @@ async def test_generation_rejects_incomplete_or_out_of_part_edits(monkeypatch, a
 def test_edits_use_original_ranges_and_support_insertion_deletion_and_adjacent_edits():
     original = '# Keep\r\nalpha beta gamma\r\n[link](target)\r\n'
     edits = [
-        DocumentEdit(old_text='gamma', new_text=''),
-        DocumentEdit(old_text='beta ', new_text='gamma '),
-        DocumentEdit(old_text='alpha ', new_text='alpha added '),
+        DocumentEdit(**proposal_edit('gamma', '', 2)),
+        DocumentEdit(**proposal_edit('beta ', 'gamma ', 2)),
+        DocumentEdit(**proposal_edit('alpha ', 'alpha added ', 2)),
     ]
-    assert apply_edits(original, edits) == '# Keep\r\nalpha added gamma \r\n[link](target)\r\n'
+    spec = NumberedSpecification(original, list(range(len(original) + 1)), line_offsets(original))
+    ranges = spec.locate(original, 0, edits, edits)
+    assert apply_edits(original, ranges) == '# Keep\r\nalpha added gamma \r\n[link](target)\r\n'
 
 
 @pytest.mark.parametrize(('text', 'edits', 'reason'), [
-    ('abc', [('missing', 'new')], '一致しません'),
-    ('abc abc', [('abc', 'new')], '一意ではありません'),
-    ('aaa', [('aa', 'new')], '一意ではありません'),
-    ('abcdef', [('abc', 'new'), ('bcde', 'other')], '重複'),
-    ('abc', [('abc', 'new'), ('abc', 'other')], '重複'),
-    ('abc', [('abc', 'abc')], '変更のない'),
+    ('abc', [proposal_edit('missing', 'new')], '一致しません'),
+    ('abc\nother', [proposal_edit('abc', 'new', 2)], '一致しません'),
+    ('abc\nother', [proposal_edit('abc', 'new', 2, 1)], '範囲外'),
+    ('abc abc', [proposal_edit('abc', 'new')], '一意ではありません'),
+    ('aaa', [proposal_edit('aa', 'new')], '一意ではありません'),
+    ('abcdef', [proposal_edit('abc', 'new'), proposal_edit('bcde', 'other')], '重複'),
+    ('abc', [proposal_edit('abc', 'new'), proposal_edit('abc', 'other')], '重複'),
+    ('abc', [proposal_edit('abc', 'abc')], '変更のない'),
 ])
 async def test_generation_rejects_invalid_edits_without_changing_original(monkeypatch, text, edits, reason):
     ai = AI(Settings(retry_count=0))
-    content = {'edits': [{'old_text': old, 'new_text': new} for old, new in edits],
+    content = {'edits': edits,
                'summary': '変更', 'change_ids': ['c']}
     method = AsyncMock(return_value=SimpleNamespace(content=content))
     client = SimpleNamespace(context_window=128000, max_output_tokens=1024, chat=SimpleNamespace(create=method))
@@ -495,7 +569,7 @@ async def test_generation_rejects_invalid_edits_without_changing_original(monkey
     assert document.text == text
 
 
-@pytest.mark.parametrize('edits', [[], [{'old_text': '', 'new_text': '追加'}]])
+@pytest.mark.parametrize('edits', [[], [proposal_edit('', '追加')]])
 async def test_generation_rejects_empty_edits_or_empty_anchor(monkeypatch, edits):
     ai = AI(Settings(retry_count=0))
     content = {'edits': edits, 'summary': '変更', 'change_ids': ['c']}
@@ -533,7 +607,7 @@ async def test_generation_reports_actual_stages_including_lock_wait_and_retry(mo
         assert stages[-1] == 4
         if retry and stages.count(4) == 1:
             raise ConnectionError('temporary failure')
-        return SimpleNamespace(content={'edits': [{'old_text': '# 旧仕様', 'new_text': '# 新仕様'}],
+        return SimpleNamespace(content={'edits': [proposal_edit('# 旧仕様', '# 新仕様')],
                                         'summary': '変更', 'change_ids': ['c']})
 
     def parse(response, schema):
@@ -663,10 +737,10 @@ async def test_standalone_document_mask_is_reused_and_conflicting_labels_restore
 
     async def generate(message, **kwargs):
         data = json.loads(message)
-        assert data['specification'] != data['changes'][0]['summary']
+        source = unnumber(data['specification'])
+        assert source != data['changes'][0]['summary']
         assert '文書の社名' not in message and '要求の社名' not in message
-        return SimpleNamespace(content={'edits': [{'old_text': data['specification'],
-                                                  'new_text': data['specification'] + 'の新仕様'}],
+        return SimpleNamespace(content={'edits': [proposal_edit(source, source + 'の新仕様')],
                                         'summary': data['changes'][0]['summary'],
                                         'change_ids': ['c']})
 
@@ -794,7 +868,7 @@ async def test_unmask_failure_does_not_return_masked_result(monkeypatch, role_se
 async def test_unmask_failure_prevents_applying_document_edits(monkeypatch):
     ai = AI(Settings(retry_count=0))
     use_sensitive_redactor(ai, '秘密社', fail_at='/unmask')
-    content = {'edits': [{'old_text': '[社1]', 'new_text': '[社1]の新仕様'}],
+    content = {'edits': [proposal_edit('[社1]', '[社1]の新仕様')],
                'summary': '変更', 'change_ids': ['c']}
     method = AsyncMock(return_value=SimpleNamespace(content=content))
     client = SimpleNamespace(context_window=128000, max_output_tokens=1024, chat=SimpleNamespace(create=method))
@@ -819,7 +893,8 @@ async def test_masked_input_budget_is_checked_before_model_call(monkeypatch, ope
         return MaskResult(masked_parts=parts, mapping=[])
 
     monkeypatch.setattr(ai.redactor, 'mask', AsyncMock(side_effect=mask))
-    monkeypatch.setattr(ai.redactor, 'mask_markdown', AsyncMock(side_effect=lambda text, *, filename: mask([text])))
+    unchanged = MaskResult(masked_parts=[{'id': '0', 'masked_text': '仕様'}], mapping=[])
+    monkeypatch.setattr(ai.redactor, 'mask_markdown', AsyncMock(return_value=unchanged))
     document = Snapshot(document_id='a', file_path='a.md', text='仕様', sha256='hash')
     with pytest.raises(ServiceError, match='トークン上限'):
         if operation == 'generate':

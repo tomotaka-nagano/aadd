@@ -99,6 +99,17 @@ class Generated(BaseModel):
     change_ids: list[str] = Field(min_length=1)
 
 
+class DocumentEdit(BaseModel):
+    old_text: str = Field(min_length=1)
+    new_text: str
+
+
+class GeneratedEdits(BaseModel):
+    edits: list[DocumentEdit] = Field(min_length=1)
+    summary: str = Field(min_length=1)
+    change_ids: list[str] = Field(min_length=1)
+
+
 class Proposal(Generated):
     id: str = Field(default_factory=identifier)
     document_id: str

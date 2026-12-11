@@ -16,7 +16,7 @@ from typesafe_sdk import Noul, NoulAnswer
 from aadd.config import Settings
 from aadd.external import ServiceError, call_service
 from aadd.models import Assessment, Change, Extraction, ExtractionPlan, Generated, MaskPreview, Project, Refinement
-from aadd.models import Snapshot, SpecificationSearch
+from aadd.models import DocumentEdit, GeneratedEdits, Snapshot, SpecificationSearch
 from aadd.redactor import MaskResult, Redactor, merge_masks, replace_strings, strings
 from aadd.usage import rate, run_usage
 
@@ -53,8 +53,12 @@ REFINE = (
     '検索で見つかっただけで関係が薄い抜粋は根拠にしないでください。'
 )
 GENERATE = (
-    SYSTEM + '指定された全変更を元Markdownに反映し、modifiedに修正後の全文を返してください。'
-    '未指定部分、見出し構造、表、リンクを保持してください。summaryに修正要約、'
+    SYSTEM + '指定された全変更を元Markdownに反映するための修正箇所のみをeditsに返してください。'
+    '全文や変更のない部分は出力しないでください。各修正のold_textには元Markdownの連続する記述を'
+    '空白・改行・伏せ字を含め正確にコピーし、new_textにはその箇所の修正後の記述を返してください。'
+    'old_textは元Markdown内で一意になる最小限の前後文脈を含め、修正箇所同士を重複させないでください。'
+    'すべてのold_textは修正前の元Markdownを参照してください。追加は既存記述を文脈として含めて置換し、'
+    '削除はnew_textを空文字にしてください。未指定部分、見出し構造、表、リンクを保持してください。summaryに修正要約、'
     'change_idsに適用した変更のIDをそのまま全件返してください。'
 )
 QUESTION = (
@@ -131,6 +135,26 @@ def parse_response(response, schema: type[BaseModel]):
     if isinstance(response.content, str):
         return schema.model_validate_json(response.content)
     return schema.model_validate(response.content)
+
+
+def edit_range(text: str, edit: DocumentEdit) -> tuple[int, int, str]:
+    start = text.find(edit.old_text)
+    if start < 0:
+        raise ServiceError('修正箇所の原文が仕様書と一致しません。修正案を再生成してください。')
+    if text.find(edit.old_text, start + 1) >= 0:
+        raise ServiceError('修正箇所の原文が仕様書内で一意ではありません。修正案を再生成してください。')
+    if edit.old_text == edit.new_text:
+        raise ServiceError('変更のない修正箇所が含まれています。修正案を再生成してください。')
+    return start, start + len(edit.old_text), edit.new_text
+
+
+def apply_edits(text: str, edits: list[DocumentEdit]) -> str:
+    ranges = sorted(edit_range(text, edit) for edit in edits)
+    if any(left[1] > right[0] for left, right in zip(ranges, ranges[1:])):
+        raise ServiceError('修正箇所が重複しています。修正案を再生成してください。')
+    for start, end, replacement in reversed(ranges):
+        text = text[:start] + replacement + text[end:]
+    return text
 
 
 def necessity(response) -> Assessment:
@@ -236,7 +260,7 @@ class AI:
             await self.budget(message + instruction + schema_text, client)
 
             async def operation():
-                await report('4/6 LLM に問い合わせ中（修正後の仕様書全文を生成）')
+                await report('4/6 LLM に問い合わせ中（修正箇所のみを生成）')
                 response = await self.model_call(
                     lambda: client.chat.create(message, system_prompt=instruction, response_format=schema))
                 await report('5/6 LLM の応答を解析中')
@@ -404,5 +428,11 @@ class AI:
 
     async def generate(self, changes: list[Change], document: Snapshot, *,
                        progress: Callable[[str], Awaitable[None]] | None = None) -> Generated:
-        return await self.structured({'changes': [change.model_dump() for change in changes]}, Generated, GENERATE,
-                                     document=document, progress=progress)
+        data = {'changes': [change.model_dump() for change in changes]}
+        result = await self.structured(data, GeneratedEdits, GENERATE, document=document, progress=progress)
+        if not isinstance(result, GeneratedEdits):
+            raise ServiceError('生成AIの修正箇所の形式が不正です。')
+        if progress is not None:
+            await progress('6/6 修正箇所を検証・適用中')
+        return Generated(modified=apply_edits(document.text, result.edits), summary=result.summary,
+                         change_ids=result.change_ids)

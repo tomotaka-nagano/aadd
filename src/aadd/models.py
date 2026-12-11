@@ -110,6 +110,12 @@ class GeneratedEdits(BaseModel):
     change_ids: list[str] = Field(min_length=1)
 
 
+class PartialGeneratedEdits(BaseModel):
+    edits: list[DocumentEdit]
+    summary: str
+    change_ids: list[str]
+
+
 class Proposal(Generated):
     id: str = Field(default_factory=identifier)
     document_id: str

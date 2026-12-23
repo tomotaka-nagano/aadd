@@ -333,7 +333,9 @@ async def test_extract_masks_all_inputs_and_restores_json_values(monkeypatch, ro
     ai = AI(role_settings)
     requests = use_sensitive_redactor(ai, secret)
     content = {'changes': [{'summary': '[社1]を変更', 'before': None, 'after': '[社1]',
-                            'sources': ['[社1].md'], 'unknowns': ['[社1]を確認']}]}
+                            'sources': ['[社1].md'], 'unknowns': ['[社1]を確認'],
+                            'questions': [{'prompt': '[社1]ですか？', 'reason': '通知先の確認', 'blocking': True,
+                                           'options': ['[社1]', '別の通知先']}]}]}
     method = AsyncMock(return_value=SimpleNamespace(content=json.dumps(content) if as_json else content))
     client = SimpleNamespace(context_window=128000, max_output_tokens=16000, chat=SimpleNamespace(create=method))
     monkeypatch.setattr(ai, 'client', AsyncMock(return_value=client))
@@ -348,6 +350,8 @@ async def test_extract_masks_all_inputs_and_restores_json_values(monkeypatch, ro
     assert result.changes[0].before is None
     assert result.changes[0].sources == [secret + '.md']
     assert result.changes[0].unknowns == [secret + 'を確認']
+    assert result.changes[0].questions[0].prompt == secret + 'ですか？'
+    assert result.changes[0].questions[0].options == [secret, '別の通知先']
     assert requests[0][0] == '/mask'
     assert all(path == '/unmask' for path, _ in requests[1:])
 

@@ -319,7 +319,7 @@ async def test_extract_and_generate_grouped(tmp_path):
     project = store.get(project.id)
     assert project.revision == 1
     assert project.changes[0].after == '2秒'
-    project.changes.append(Change(summary='関連変更'))
+    project.changes.append(Change(summary='関連変更', after='表示を更新する'))
     store.update(project.id, lambda current: setattr(current, 'changes', project.changes))
     run = await engine.start(project.id, 'generate', 1)
     await finish(engine)
@@ -335,7 +335,7 @@ async def test_extract_and_generate_grouped(tmp_path):
 
 async def test_partial_assessment_stops_generation_then_resumes(tmp_path):
     store = Store(tmp_path)
-    project = store.create(Project(title='Test', request='変更', changes=[Change(summary='変更')]))
+    project = store.create(Project(title='Test', request='変更', changes=[Change(summary='変更', after='2秒')]))
     ai = FakeAI()
     ai.fail_once = True
     engine = Workflow(store, Settings(), ai, FakeKB())
@@ -356,7 +356,7 @@ async def test_no_candidates_requires_review(tmp_path):
             return []
 
     store = Store(tmp_path)
-    project = store.create(Project(title='Test', request='変更', changes=[Change(summary='変更')]))
+    project = store.create(Project(title='Test', request='変更', changes=[Change(summary='変更', after='2秒')]))
     engine = Workflow(store, Settings(), FakeAI(), EmptyKB())
     run = await engine.start(project.id, 'generate', 0)
     await finish(engine)
@@ -377,7 +377,7 @@ async def test_generation_progress_exposes_pending_and_completed_assessments(tmp
             return await super().assess(change, document)
 
     store = Store(tmp_path)
-    project = store.create(Project(title='Test', request='変更', changes=[Change(summary='時間変更')]))
+    project = store.create(Project(title='Test', request='変更', changes=[Change(summary='時間変更', after='2秒')]))
     engine = Workflow(store, Settings(concurrency=1, necessity_threshold=0.6), WaitingAI(), FakeKB())
     run = await engine.start(project.id, 'generate', 0)
     try:
@@ -423,7 +423,7 @@ async def test_generation_progress_distinguishes_concurrent_download_and_assessm
             return await super().assess(change, document)
 
     store = Store(tmp_path)
-    project = store.create(Project(title='Test', request='変更', changes=[Change(summary='時間変更')]))
+    project = store.create(Project(title='Test', request='変更', changes=[Change(summary='時間変更', after='2秒')]))
     engine = Workflow(store, Settings(concurrency=2), WaitingAI(), WaitingKB())
     run = await engine.start(project.id, 'generate', 0)
     try:
@@ -455,7 +455,7 @@ async def test_generation_substeps_are_saved_while_running_and_cleared_on_exit(t
             return await super().generate(changes, document, progress=progress)
 
     store = Store(tmp_path)
-    project = store.create(Project(title='Test', request='変更', changes=[Change(summary='時間変更')]))
+    project = store.create(Project(title='Test', request='変更', changes=[Change(summary='時間変更', after='2秒')]))
     engine = Workflow(store, Settings(), ProgressAI(), FakeKB())
     run = await engine.start(project.id, 'generate', 0)
     await finish(engine)
@@ -525,7 +525,7 @@ async def test_retry_regenerates_proposal_when_new_change_joins_document(tmp_pat
             return await super().assess(change, document)
 
     store = Store(tmp_path)
-    changes = [Change(id='first', summary='変更1'), Change(id='second', summary='変更2')]
+    changes = [Change(id='first', summary='変更1', after='2秒'), Change(id='second', summary='変更2', after='3秒')]
     project = store.create(Project(title='Test', request='変更', changes=changes))
     ai = PartialAI()
     engine = Workflow(store, Settings(), ai, FakeKB())
@@ -549,7 +549,7 @@ async def test_invalid_proposal_requires_review(tmp_path, mode):
             return Generated(modified=modified, summary='変更', change_ids=ids)
 
     store = Store(tmp_path)
-    project = store.create(Project(title='Test', request='変更', changes=[Change(summary='変更')]))
+    project = store.create(Project(title='Test', request='変更', changes=[Change(summary='変更', after='2秒')]))
     engine = Workflow(store, Settings(), InvalidAI(), FakeKB())
     run = await engine.start(project.id, 'generate', 0)
     await finish(engine)
@@ -564,7 +564,7 @@ async def test_cancel_and_restart_preserves_checkpoint(tmp_path):
             await asyncio.Event().wait()
 
     store = Store(tmp_path)
-    project = store.create(Project(title='Test', request='変更', changes=[Change(summary='変更')]))
+    project = store.create(Project(title='Test', request='変更', changes=[Change(summary='変更', after='2秒')]))
     engine = Workflow(store, Settings(), WaitingAI(), FakeKB())
     run = await engine.start(project.id, 'generate', 0)
     while not store.find_run(run.id)[1].documents:

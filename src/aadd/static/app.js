@@ -2,6 +2,7 @@
 
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
+const changeQuestions = new WeakMap();
 const state = { project: null, files: [], dirty: false, pending: false, phase: 'request',
   selectedRun: null, selectedProposal: null, document: 'diff', epoch: 0, projects: [],
   specVersions: null, specVersionsLoading: true };
@@ -78,6 +79,10 @@ function controls() {
   for (const selector of ['#save-changes', '#generate-button', '#add-change', '#delete-project']) {
     $(selector).disabled = busy;
   }
+  const rows = $$('.change-item');
+  const ready = rows.filter((row) => row.dataset.ready === 'true').length;
+  $('#generate-button').disabled = busy || !ready;
+  $('#generation-readiness').textContent = rows.length ? `修正案の対象 ${ready} 件 / 保留 ${rows.length - ready} 件` : '';
   $('#request-text').readOnly = Boolean(state.project) || state.pending;
   $('#files').disabled = Boolean(state.project) || state.pending;
   $('#attach-label').hidden = Boolean(state.project);
@@ -235,6 +240,86 @@ function markDirty() {
   controls();
 }
 
+function questionEditor(question, saved, update) {
+  const group = node('fieldset', 'clarification');
+  const picker = node('select');
+  picker.append(new Option('未回答', ''),
+    ...question.options.map((option, index) => new Option(option, String(index))),
+    new Option('自由記述', 'text'), new Option('分からない', 'unknown'));
+  picker.value = saved?.kind === 'option' ? String(question.options.indexOf(saved.value)) : saved?.kind || '';
+  const answerLabel = node('label');
+  const answerCaption = node('span');
+  const text = node('textarea');
+  text.rows = 2;
+  text.maxLength = 2000;
+  text.value = saved?.kind === 'text' || saved?.kind === 'unknown' ? saved.value : '';
+  answerLabel.append(answerCaption, text);
+  const pickerLabel = node('label', '', '回答方法');
+  pickerLabel.append(picker);
+  const apply = node('button', 'button secondary');
+  apply.type = 'button';
+  apply.setAttribute('aria-pressed', String(saved?.confirmed || false));
+  group.append(node('legend', '', question.prompt), node('p', 'muted',
+    `${question.blocking ? '必須' : '任意'}：${question.reason}`), pickerLabel, answerLabel, apply);
+
+  function read() {
+    const kind = picker.value;
+    if (!kind) return null;
+    if (kind === 'unknown') return { kind, value: text.value.trim(), confirmed: false };
+    const value = kind === 'text' ? text.value.trim() : question.options[Number(kind)];
+    return value ? { kind: kind === 'text' ? 'text' : 'option', value,
+      confirmed: apply.getAttribute('aria-pressed') === 'true' } : null;
+  }
+
+  function refresh() {
+    const answer = read();
+    answerLabel.hidden = !['text', 'unknown'].includes(picker.value);
+    answerCaption.textContent = picker.value === 'unknown' ? '分からない理由（任意）' : '自由記述の回答';
+    apply.hidden = !answer || answer.kind === 'unknown';
+    apply.textContent = answer?.confirmed ? '反映を取り消す' : '変更後への反映を確認';
+  }
+
+  picker.addEventListener('change', () => {
+    text.value = '';
+    apply.setAttribute('aria-pressed', 'false');
+    refresh();
+    update();
+  });
+  text.addEventListener('input', () => {
+    apply.setAttribute('aria-pressed', 'false');
+    refresh();
+  });
+  apply.addEventListener('click', () => {
+    apply.setAttribute('aria-pressed', String(!read()?.confirmed));
+    refresh();
+    update();
+  });
+  refresh();
+  return { group, question, read };
+}
+
+function renderReadiness(row) {
+  const reasons = [];
+  if (!row.querySelector('[data-field="after"]').value.trim()) reasons.push('変更後の挙動・仕様が未記載');
+  const details = [];
+  for (const { question, read } of changeQuestions.get(row)) {
+    const answer = read();
+    if (question.blocking && !answer?.confirmed) {
+      const status = !answer ? '未回答' : answer.kind === 'unknown' ? '分からない' : '未反映';
+      reasons.push(`${status}：${question.prompt}`);
+    }
+    if (answer && answer.kind !== 'unknown') {
+      details.push(node('li', '', `${answer.confirmed ? '反映済み' : '反映案'}：${question.prompt} → ${answer.value}`));
+    }
+  }
+  const preview = row.querySelector('.answer-preview');
+  preview.hidden = !details.length;
+  preview.querySelector('ul').replaceChildren(...details);
+  row.dataset.ready = String(!reasons.length);
+  row.querySelector('.requirement-readiness').textContent = reasons.length
+    ? `保留：${reasons.join(' / ')}` : '修正案を作成できます。';
+}
+
 function appendChange(change, evidence = []) {
   const fragment = $('#change-template').content.cloneNode(true);
   const row = fragment.querySelector('.change-item');
@@ -243,12 +328,18 @@ function appendChange(change, evidence = []) {
     const value = change[field];
     row.querySelector(`[data-field="${field}"]`).value = Array.isArray(value) ? value.join('\n') : value || '';
   }
+  const update = () => { renderReadiness(row); markDirty(); };
+  const editors = (change.questions || []).map((question, index) => questionEditor(question, change.answers?.[index], update));
+  changeQuestions.set(row, editors);
+  row.querySelector('.question-list').append(...(editors.length
+    ? editors.map(({ group }) => group) : [node('p', 'muted', '確認の質問はありません。')]));
   if (evidence?.length) {
     const paths = evidence.map((item) => item.file_path).join('、');
-    row.append(node('p', 'muted', `要件整理の根拠（抽出時）：${paths}`));
+    row.querySelector('.requirement-spec').append(node('p', 'muted', `要件整理の根拠（抽出時）：${paths}`));
   }
   row.querySelector('.remove-change').addEventListener('click', () => { row.remove(); renumber(); markDirty(); });
-  row.addEventListener('input', markDirty);
+  row.addEventListener('input', update);
+  renderReadiness(row);
   $('#change-list').append(fragment);
   renumber();
 }
@@ -341,8 +432,14 @@ function renderProgressLog(selector, run) {
 function collectChanges() {
   return $$('.change-item').map((row) => {
     const get = (field) => row.querySelector(`[data-field="${field}"]`).value.trim();
+    const editors = changeQuestions.get(row);
+    const answers = Object.fromEntries(editors.flatMap(({ read }, index) => {
+      const answer = read();
+      return answer ? [[index, answer]] : [];
+    }));
     return { id: row.dataset.id, summary: get('summary'), before: get('before') || null, after: get('after') || null,
-      sources: get('sources').split('\n').filter(Boolean), unknowns: get('unknowns').split('\n').filter(Boolean) };
+      sources: get('sources').split('\n').filter(Boolean), unknowns: get('unknowns').split('\n').filter(Boolean),
+      questions: editors.map(({ question }) => question), answers };
   });
 }
 
@@ -461,6 +558,10 @@ function renderGenerationCounts(run) {
 function renderIssues(run) {
   const issues = $('#run-issues');
   if (run.revision !== state.project.revision) issues.append(node('p', '', 'この結果は過去の版です。要件は更新されています。'));
+  if (run.held_requirements?.length) {
+    issues.append(node('p', '', '次の要件は保留のため、修正案に含めていません。'),
+      ...run.held_requirements.map((message) => node('p', '', message)));
+  }
   issues.append(...run.issues.map((message) => node('p', '', message)));
   if (['review', 'failed', 'interrupted'].includes(run.status) && run.revision === state.project.revision) {
     const retry = node('button', 'button secondary');

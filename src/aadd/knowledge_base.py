@@ -87,7 +87,7 @@ class KnowledgeBase:
         return [doc.file_path for doc in result.documents]
 
     async def search(self, change: Change, *, selection: SpecSelection | None = None) -> list[Candidate]:
-        query = '\n'.join(filter(None, [change.summary, change.before, change.after]))
+        query = '\n'.join(filter(None, [change.summary, change.before, change.after, *change.confirmed_details()]))
         return await self.search_query(query, selection=selection)
 
     async def search_query(self, query: str, *, selection: SpecSelection | None = None) -> list[Candidate]:

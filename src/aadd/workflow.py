@@ -41,13 +41,26 @@ def begin_run(project: Project, kind: str, revision: int) -> Run:
     editable(project)
     if revision != project.revision:
         raise Conflict('古い版です。案件を再読込みしてください。')
-    if kind == 'generate' and not project.changes:
-        raise ValueError('要件を抽出・確認してください。')
     run = Run(kind=kind, revision=revision, changes=[item.model_copy(deep=True) for item in project.changes])
     if kind == 'generate':
-        run.evidence_candidates = matching_evidence(project, run.changes)
+        prepare_generation(project, run)
     project.runs.append(run)
     return run
+
+
+def prepare_generation(project: Project, run: Run) -> None:
+    if not run.changes:
+        raise ValueError('要件を抽出・確認してください。')
+    ready = []
+    for change in run.changes:
+        if reasons := change.hold_reasons():
+            run.held_requirements.append(f'「{change.summary}」：{" / ".join(reasons)}')
+        else:
+            ready.append(change)
+    if not ready:
+        raise ValueError('修正案を作成できる要件がありません。変更後の仕様と必須の質問を確認してください。')
+    run.changes = ready
+    run.evidence_candidates = matching_evidence(project, ready)
 
 
 def latest_extraction(project: Project) -> Run | None:
@@ -117,7 +130,7 @@ class Workflow:
         await self.report(project, run, message)
 
     async def report_draft(self, project: Project, run: Run, draft: ExtractionPlan, heading: str) -> None:
-        run.extraction_draft = [Change.model_validate(item.model_dump()) for item in draft.changes]
+        run.extraction_draft = draft.changes
         questions = ' / '.join(item.question for item in draft.searches)
         decision = f'追加探索が必要：{questions}' if questions else '追加探索なし：確認すべき点が提案されませんでした。'
         reason = f'\n整理時の根拠：{draft.search_reason}' if draft.search_reason else ''

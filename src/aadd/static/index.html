@@ -83,7 +83,7 @@
             </div>
             <span id="revision" class="metadata"></span>
           </div>
-          <p class="muted">変更要求と添付資料から抽出した要件を、修正案の作成前に確認・整理します。要件ごとに、変更前と変更後の挙動・仕様、出典、不明点を確認してください。</p>
+          <p class="muted">要件と質問を確認し、回答は変更後への反映内容を確認してください。「分からない」も保存でき、保留中の要件を除いて修正案を作成できます。</p>
           <details id="extraction-progress" class="progress-log" hidden>
             <summary>要件抽出の途中経過</summary>
             <p class="progress-waiting muted">途中経過を待っています。</p>
@@ -94,6 +94,7 @@
           <form id="changes-form">
             <fieldset id="change-fields"><div id="change-list"></div></fieldset>
             <div class="change-actions"><button id="add-change" type="button" class="button secondary"><i data-lucide="plus"></i>要件を追加</button><span id="dirty-state" class="muted" aria-live="polite"></span></div>
+            <p id="generation-readiness" class="muted" role="status"></p>
             <div class="form-footer"><button id="save-changes" type="button" class="button secondary"><i data-lucide="save"></i>保存</button><button id="generate-button" type="submit" class="button primary"><i data-lucide="play"></i>要件を確定して修正案を作成</button></div>
           </form>
         </section>
@@ -134,8 +135,19 @@
   <template id="change-template">
     <article class="change-item">
       <div class="change-item-heading"><span class="change-index"></span><label class="summary-label">要件の概要<input data-field="summary" required maxlength="2000"></label><button type="button" class="icon-button remove-change" title="要件を削除" aria-label="要件を削除"><i data-lucide="trash-2"></i></button></div>
-      <div class="before-after"><label><span class="field-marker before-marker"></span>変更前<textarea data-field="before" rows="3" maxlength="12000" placeholder="未記載"></textarea></label><label><span class="field-marker after-marker"></span>変更後<textarea data-field="after" rows="3" maxlength="12000" placeholder="未記載"></textarea></label></div>
-      <details class="change-details"><summary>出典・不明点</summary><div class="before-after"><label>出典<textarea data-field="sources" rows="2"></textarea></label><label>不明点<textarea data-field="unknowns" rows="2"></textarea></label></div></details>
+      <div class="requirement-review">
+        <div class="requirement-spec">
+          <label><span class="field-marker before-marker"></span>変更前<textarea data-field="before" rows="3" maxlength="12000" placeholder="未記載"></textarea></label>
+          <label><span class="field-marker after-marker"></span>変更後<textarea data-field="after" rows="3" maxlength="12000" placeholder="未記載"></textarea></label>
+          <section class="answer-preview" hidden><h3>変更後への回答の反映</h3><ul></ul></section>
+          <details class="change-details"><summary>出典・不明点</summary><div class="before-after"><label>出典<textarea data-field="sources" rows="2"></textarea></label><label>不明点<textarea data-field="unknowns" rows="2"></textarea></label></div></details>
+          <p class="requirement-readiness muted"></p>
+        </div>
+        <section class="requirement-questions" aria-label="要件を確定するための質問">
+          <h2>確認の質問</h2>
+          <div class="question-list"></div>
+        </section>
+      </div>
     </article>
   </template>
 </body>

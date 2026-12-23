@@ -147,7 +147,7 @@ def test_busy_project_rejects_mutation(client):
 
 def test_run_completion_and_download(client, capsys):
     store = client.app.state.store
-    project = store.create(Project(title='Test', request='変更', changes=[Change(summary='時間変更')]))
+    project = store.create(Project(title='Test', request='変更', changes=[Change(summary='時間変更', after='2秒')]))
     response = client.post(f'/api/projects/{project.id}/runs', json={'revision': 0})
     assert response.status_code == 202
     run_id = response.json()['id']
@@ -162,6 +162,54 @@ def test_run_completion_and_download(client, capsys):
     assert client.get(url).json()['modified'] == '# 仕様\n2秒\n'
     assert client.get(url + '/download?format=diff').text == proposal['diff']
     assert client.get(url + '/download?format=bad').status_code == 422
+
+
+def test_clarification_answers_persist_and_only_ready_requirements_generate(client):
+    project = client.app.state.store.create(Project(title='Test', request='異常通知と時間変更'))
+    url = f'/api/projects/{project.id}'
+    question = {'prompt': 'どの異常を通知しますか？', 'reason': '通知条件を決めるため',
+                'options': ['電源異常'], 'blocking': True}
+    held = {'id': 'notify', 'summary': '異常通知', 'after': '異常を通知する', 'questions': [question],
+            'answers': {'0': {'kind': 'unknown', 'value': '確認先が不明'}}}
+    ready = {'id': 'time', 'summary': '時間変更', 'after': '2秒',
+             'questions': [{**question, 'blocking': False}]}
+    assert client.put(url + '/changes', json={'revision': 0, 'changes': [held]}).status_code == 200
+    assert client.post(url + '/runs', json={'revision': 1}).status_code == 422
+    assert client.put(url + '/changes', json={'revision': 1, 'changes': [held, ready]}).status_code == 200
+    saved = client.get(url).json()['changes'][0]
+    assert saved['answers']['0'] == {'kind': 'unknown', 'value': '確認先が不明', 'confirmed': False}
+    response = client.post(url + '/runs', json={'revision': 2})
+    assert response.status_code == 202
+    client.portal.call(wait_for_tasks, client.app.state.workflow)
+    run = client.get(f'/api/runs/{response.json()["id"]}').json()['run']
+    assert [change['id'] for change in run['changes']] == ['time']
+    assert run['held_requirements'] == ['「異常通知」：分からない：どの異常を通知しますか？']
+    assert client.app.state.workflow.ai.generated == [['time']]
+
+
+@pytest.mark.parametrize(('answer', 'expected_status', 'details'), [
+    ({'kind': 'option', 'value': '電源異常'}, 422, []),
+    ({'kind': 'option', 'value': '電源異常', 'confirmed': True}, 202, ['対象は？ → 電源異常']),
+    ({'kind': 'text', 'value': '温度異常', 'confirmed': True}, 202, ['対象は？ → 温度異常']),
+    ({'kind': 'option', 'value': '候補にない値'}, None, []),
+    ({'kind': 'unknown', 'confirmed': True}, None, []),
+])
+def test_clarification_confirmation_controls_generation(client, answer, expected_status, details):
+    project = client.app.state.store.create(Project(title='Test', request='異常通知'))
+    url = f'/api/projects/{project.id}'
+    change = {'summary': '異常通知', 'after': '異常を通知する',
+              'questions': [{'prompt': '対象は？', 'reason': '通知条件', 'blocking': True, 'options': ['電源異常']}],
+              'answers': {'0': answer}}
+    saved = client.put(url + '/changes', json={'revision': 0, 'changes': [change]})
+    if expected_status is None:
+        assert saved.status_code == 422
+        return
+    assert saved.status_code == 200
+    proposal_data = Change.model_validate(saved.json()['changes'][0]).proposal_data()
+    assert proposal_data['confirmed_details'] == details
+    assert 'answers' not in proposal_data and 'questions' not in proposal_data
+    assert client.post(url + '/runs', json={'revision': 1}).status_code == expected_status
+    client.portal.call(wait_for_tasks, client.app.state.workflow)
 
 
 async def wait_for_tasks(engine):

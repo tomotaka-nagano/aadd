@@ -121,6 +121,16 @@ fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
 .summary-label { flex: 1; min-width: 0; }
 .summary-label input { display: block; margin-top: 7px; font-weight: 600; padding: 10px 12px; }
 .change-item-heading .icon-button { margin-bottom: 3px; }
+.requirement-review { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 20px; }
+.requirement-spec > label { display: block; margin-bottom: 12px; }
+.requirement-questions { border: 1px solid var(--line); border-radius: 8px; padding: 14px; overflow-wrap: anywhere; }
+.requirement-questions h2, .answer-preview h3 { font-size: 14px; margin: 0 0 8px; }
+.clarification { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 10px; }
+.clarification legend { font-size: 13px; font-weight: 600; padding: 0 4px 0 0; }
+.clarification label { display: block; margin: 8px 0; }
+.clarification select { width: 100%; }
+.answer-preview { overflow-wrap: anywhere; font-size: 13px; }
+.answer-preview ul { padding-inline-start: 20px; white-space: pre-wrap; }
 .before-after { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; }
 .field-marker { display: inline-block; width: 7px; height: 7px; border-radius: 3px; margin-right: 7px; vertical-align: 1px; }
 .before-marker { background: #bd7892; }
@@ -192,7 +202,7 @@ tr.selected td { background: #f0f8f2; }
   .workspace { padding: 26px 18px 48px; }
   h1 { font-size: 22px; }
   .section-heading { gap: 12px; margin-bottom: 24px; flex-wrap: wrap; }
-  .before-after { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .before-after, .requirement-review { grid-template-columns: minmax(0, 1fr); gap: 16px; }
   .notice { margin: 16px 18px 0; }
   .form-footer { flex-wrap: wrap; gap: 14px; }
   .form-footer .primary { margin-left: auto; max-width: 100%; }

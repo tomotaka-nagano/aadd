@@ -87,6 +87,7 @@ class RefiningAI(FakeAI):
         step = len(self.rounds)
         return Refinement.model_validate({
             'changes': [{'summary': '時間変更', 'after': '2秒', 'before': f'{step}秒', 'evidence_ids': [evidence[-1][0]]}],
+            'reviewed_evidence_ids': [evidence[0][0]],
             'searches': searches('q1', f'q{step * 2 + 1}', f'q{step * 2 + 2}'),
         })
 
@@ -105,11 +106,24 @@ class RefiningKB(FakeKB):
 
     async def search(self, change, *, selection=None):
         self.selections.append(selection)
-        return await super().search(change, selection=selection)
+        results = await super().search(change, selection=selection)
+        return [*results, Candidate(document_id='q6', file_path='q6.md', title='q6', max_score=0.7)]
 
 
-async def test_requirement_refinement_has_bounded_rounds_and_does_not_seed_generation(tmp_path, capsys):
-    ai, kb = RefiningAI(), RefiningKB()
+@pytest.mark.parametrize(('edit', 'evidence_score', 'target'), [
+    (False, 0.8, 'q6'), (False, 0.5, 'a'), (False, None, 'a'), (True, 0.8, 'a'),
+])
+async def test_refinement_evidence_is_evaluated_before_search(tmp_path, capsys, edit, evidence_score, target):
+    class EvidenceAI(RefiningAI):
+        async def assess(self, change, document):
+            if document.document_id != 'q6':
+                return await super().assess(change, document)
+            self.assessed.append((change.id, document.document_id))
+            if evidence_score is None and len(self.assessed) == 1:
+                raise ServiceError('根拠仕様の判断に失敗')
+            return Assessment(score=evidence_score if evidence_score is not None else 0.5, model='decision')
+
+    ai, kb = EvidenceAI(), RefiningKB()
     store = Store(tmp_path)
     selection = SpecSelection(version='latest', paths=['spec/upk/1.0000.001/a.md'])
     project = store.create(Project(title='Test', request='変更', spec_selection=selection))
@@ -124,11 +138,35 @@ async def test_requirement_refinement_has_bounded_rounds_and_does_not_seed_gener
     assert list(map(len, ai.rounds)) == [2, 4, 6]
     assert result.extraction_warnings and not result.documents and not result.candidates
     assert not ai.assessed
-    generation = await engine.start(project.id, 'generate', 1)
+    change = saved.changes[0]
+    assert [item.document_id for item in result.evidence_candidates[change.id]] == ['q6']
+    confirmed = change.model_copy(update={'after': '4秒'}) if edit else change
+    store.update(project.id, lambda item: update_changes(item, ChangeUpdate(revision=1, changes=[confirmed])))
+    generation = await engine.start(project.id, 'generate', 2)
     await finish(engine)
-    assert kb.downloaded[-2:] == ['a', 'b']
-    assert kb.selections == [selection] * 7
-    assert store.find_run(generation.id)[1].status == 'completed'
+    _, completed = store.find_run(generation.id)
+    assert completed.status == 'completed'
+    assert completed.selections == {change.id: target}
+    assert list(completed.proposals) == [target]
+    assessed = [document_id for _, document_id in ai.assessed]
+    assert kb.downloaded.count('q6') == 2
+    assert 'q1' not in assessed
+    if target == 'q6':
+        assert assessed == ['q6']
+        assert not completed.candidates
+        assert kb.selections == [selection] * 6
+        assert any('要件整理の根拠候補の中で' in item for item in completed.progress)
+    else:
+        assert set(assessed) == {'q6', 'a', 'b'}
+        assert assessed.count('q6') == (2 if evidence_score is None else 1)
+        assert (assessed[0] == 'q6') is not edit
+        assert bool(completed.evidence_candidates) is not edit
+        assert kb.selections == [selection] * 7
+        assert any('KB 検索に進みます' in item for item in completed.progress)
+        if edit:
+            assert any('抽出後に要件が編集されたため' in item for item in completed.progress)
+        if evidence_score is None:
+            assert any('根拠仕様の判断に失敗' in item and 'KB 検索' in item for item in completed.progress)
     logs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [line['run_id'] for line in logs] == [run.id, generation.id]
 
@@ -210,7 +248,7 @@ async def test_extraction_progress_exposes_draft_and_file_before_refinement_fini
         async def plan_extraction(self, data):
             _, active = store.find_run(run.id)
             assert active.stage == 'extracting'
-            assert active.progress[-1] == '変更内容を抽出中 (LLM への問い合わせ)'
+            assert active.progress[-1] == '要件を抽出中 (LLM への問い合わせ)'
             return await super().plan_extraction(data)
 
         async def refine(self, data, draft, evidence):
@@ -265,7 +303,7 @@ async def test_empty_scope_extraction_completes_but_cannot_generate(tmp_path):
     updated = store.get(project.id)
     assert updated.changes == [] and updated.revision == 1
     assert store.find_run(run.id)[1].status == 'completed'
-    with pytest.raises(ValueError, match='変更内容を抽出・確認'):
+    with pytest.raises(ValueError, match='要件を抽出・確認'):
         await engine.start(project.id, 'generate', 1)
     with pytest.raises(ValueError):
         ChangeUpdate(revision=1, changes=[])
@@ -356,7 +394,7 @@ async def test_generation_progress_exposes_pending_and_completed_assessments(tmp
     assert not completed.active_steps
     assert any('b.md：decision の修正必要性 0.6（0〜1、しきい値 0.6 以下・選定対象外）' in entry
                for entry in completed.progress)
-    assert any('a.md を選定。必要性の最高値 0.9 がしきい値 0.6 を超えたため、追加探索せず' in entry
+    assert any('a.md を選定。KB 検索候補の中で必要性の最高値 0.9 がしきい値 0.6 を超えたため、追加探索せず' in entry
                for entry in completed.progress)
     assert completed.progress[-1] == '修正案を生成中：生成を準備中 (a.md)'
 

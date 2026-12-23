@@ -8,7 +8,8 @@ from aadd.ai import AI, DocumentMasks, document_masks
 from aadd.config import Settings
 from aadd.external import ServiceError
 from aadd.knowledge_base import KnowledgeBase
-from aadd.models import Assessment, Candidate, Change, ChangeUpdate, ExtractionPlan, Project, Proposal, Run, identifier
+from aadd.models import Assessment, Candidate, Change, ChangeUpdate, ExtractionPlan, Project, Proposal, Refinement, Run
+from aadd.models import identifier
 from aadd.storage import Conflict, Store, editable, finish_write
 from aadd.usage import RunUsage, run_usage
 
@@ -41,10 +42,25 @@ def begin_run(project: Project, kind: str, revision: int) -> Run:
     if revision != project.revision:
         raise Conflict('古い版です。案件を再読込みしてください。')
     if kind == 'generate' and not project.changes:
-        raise ValueError('変更内容を抽出・確認してください。')
+        raise ValueError('要件を抽出・確認してください。')
     run = Run(kind=kind, revision=revision, changes=[item.model_copy(deep=True) for item in project.changes])
+    if kind == 'generate':
+        run.evidence_candidates = matching_evidence(project, run.changes)
     project.runs.append(run)
     return run
+
+
+def latest_extraction(project: Project) -> Run | None:
+    return next((run for run in reversed(project.runs) if run.kind == 'extract' and run.status == 'completed'), None)
+
+
+def matching_evidence(project: Project, changes: list[Change]) -> dict[str, list[Candidate]]:
+    extraction = latest_extraction(project)
+    if extraction is None:
+        return {}
+    original = {change.id: change for change in extraction.changes}
+    return {change.id: extraction.evidence_candidates[change.id] for change in changes
+            if change.id in extraction.evidence_candidates and original.get(change.id) == change}
 
 
 def choose(candidates, assessments, threshold: float) -> str | None:
@@ -141,13 +157,26 @@ class Workflow:
         await self.stage(project, run, 'preparing_extraction')
         data = await self.ai.extraction_data(project)
         run.stage = 'extracting'
-        await self.report(project, run, '変更内容を抽出中 (LLM への問い合わせ)')
+        await self.report(project, run, '要件を抽出中 (LLM への問い合わせ)')
         draft = await self.ai.plan_extraction(data)
         await self.report_draft(project, run, draft, '初稿を作成')
+        references: dict[str, Candidate] = {}
         if draft.searches:
-            draft = await self.refine_extraction(project, run, data, draft)
+            draft, references = await self.refine_extraction(project, run, data, draft)
+        self.record_extraction(run, draft, references)
+        await self.complete_extraction(project, run)
+
+    @staticmethod
+    def record_extraction(run: Run, draft: ExtractionPlan, references: dict[str, Candidate]) -> None:
         run.changes = [Change.model_validate({**item.model_dump(exclude={'evidence_ids'}), 'id': identifier()})
                        for item in draft.changes]
+        if isinstance(draft, Refinement):
+            for change, item in zip(run.changes, draft.changes, strict=True):
+                candidates = {references[key].document_id: references[key] for key in item.evidence_ids}
+                if candidates:
+                    run.evidence_candidates[change.id] = list(candidates.values())
+
+    async def complete_extraction(self, project: Project, run: Run) -> None:
         revision = project.revision + 1
 
         def apply(current):
@@ -155,6 +184,7 @@ class Workflow:
             saved = get_run(current, run.id)
             saved.changes, saved.revision = current.changes, current.revision
             saved.status, saved.stage = 'completed', 'awaiting_confirmation'
+            saved.evidence_candidates = run.evidence_candidates
             saved.extraction_warnings = run.extraction_warnings
             saved.extraction_draft = None
 
@@ -238,6 +268,7 @@ class Workflow:
     async def refine_extraction(self, project: Project, run: Run, data, draft):
         seen_queries, attempted = set(), set()
         evidence, warnings = [], []
+        references: dict[str, Candidate] = {}
         for _ in range(self.settings.refinement_max_rounds):
             warning_count = len(warnings)
             candidates = await self.refinement_candidates(project, run, draft.searches, seen_queries, warnings)
@@ -247,6 +278,7 @@ class Workflow:
                 await self.refinement_warning(project, run, warnings, '探索終了：追加で確認できる既存仕様がありませんでした。')
                 break
             evidence.extend(found)
+            references.update((key, candidates[document.document_id][0]) for key, document, _ in found)
             paths = ' / '.join(document.file_path for _, document, _ in evidence)
             run.progress.append(f'既存仕様を照合中：{paths}')
             await self.stage(project, run, 'refining_requirements')
@@ -283,7 +315,7 @@ class Workflow:
         if draft.searches:
             warnings.extend(f'未確認：{item.question}' for item in draft.searches)
         run.extraction_warnings = list(dict.fromkeys(warnings))
-        return draft
+        return draft, references
 
     async def generate(self, project: Project, run: Run) -> None:
         for change in run.changes:
@@ -299,12 +331,14 @@ class Workflow:
                 await self.propose(project, run, document_id, changes)
         run.status, run.stage = ('review' if run.issues else 'completed'), 'finished'
 
-    async def evaluate_change(self, project: Project, run: Run, change) -> None:
+    async def evaluate_change(self, project: Project, run: Run, change: Change) -> None:
         if change.id in run.selections:
             return
         try:
             run.progress.append(f'「{change.summary}」の対象仕様書を検索・確認')
             if change.id not in run.candidates:
+                if await self.select_from_evidence(project, run, change):
+                    return
                 run.stage = 'searching'
                 await self.report(project, run, 'ナレッジベースで修正対象の仕様書を検索中')
                 run.candidates[change.id] = await self.kb.search(change, selection=project.spec_selection)
@@ -315,8 +349,29 @@ class Workflow:
             run.issues.append(message)
             await self.report(project, run, f'{message}　自動で追加探索せず、確認が必要です。')
 
-    async def evaluate_candidates(self, project: Project, run: Run, change) -> None:
-        candidates = run.candidates[change.id]
+    async def select_from_evidence(self, project: Project, run: Run, change: Change) -> bool:
+        candidates = run.evidence_candidates.get(change.id)
+        if not candidates:
+            extraction = latest_extraction(project)
+            reason = ('抽出後に要件が編集された' if extraction and change.id in extraction.evidence_candidates
+                      else '引き継げる整理根拠がない')
+            await self.report(project, run, f'「{change.summary}」：{reason}ため、KB 検索に進みます。')
+            return False
+        await self.report(project, run, f'「{change.summary}」：要件整理の根拠仕様書を先に評価します。')
+        try:
+            selected = await self.assess_and_choose(project, run, change, candidates)
+        except ServiceError as error:
+            reason = str(error)
+        else:
+            if selected:
+                await self.report_selection(project, run, change, selected, '要件整理の根拠候補の中で')
+                return True
+            reason = '整理根拠の修正必要性がしきい値以下'
+        await self.report(project, run, f'「{change.summary}」：{reason}。KB 検索に進みます。')
+        return False
+
+    async def assess_and_choose(self, project: Project, run: Run, change: Change,
+                                candidates: list[Candidate]) -> str | None:
         run.assessments.setdefault(change.id, {})
         await self.stage(project, run, 'assessing')
         results = await asyncio.gather(*(self.evaluate_one(project, run, change, item) for item in candidates),
@@ -324,19 +379,28 @@ class Workflow:
         if any(isinstance(result, BaseException) for result in results):
             failures = [self.error_message(result) for result in results if isinstance(result, Exception)]
             raise ServiceError('候補の評価が不完了です。' + ' / '.join(dict.fromkeys(failures)))
-        assessments = run.assessments[change.id]
-        threshold = self.settings.necessity_threshold
-        selected = choose(candidates, assessments, threshold)
+        return choose(candidates, run.assessments[change.id], self.settings.necessity_threshold)
+
+    async def evaluate_candidates(self, project: Project, run: Run, change: Change) -> None:
+        candidates = run.candidates[change.id]
+        selected = await self.assess_and_choose(project, run, change, candidates)
         if selected:
-            run.selections[change.id] = selected
-            path = run.documents[selected].file_path
-            message = (f'「{change.summary}」：{path} を選定。必要性の最高値 {assessments[selected].score} が'
-                       f'しきい値 {threshold} を超えたため、追加探索せず修正案を作成します。')
-        else:
-            best = max((item.score for item in assessments.values()), default=None)
-            reason = f'必要性の最高値 {best} がしきい値 {threshold} 以下' if best is not None else '検索候補なし'
-            run.issues.append(f'{change.summary}: {reason}。入力や検索範囲を確認してください。')
-            message = f'「{change.summary}」：{reason}。自動で追加探索せず、入力や検索範囲の確認が必要です。'
+            await self.report_selection(project, run, change, selected, 'KB 検索候補の中で')
+            return
+        threshold = self.settings.necessity_threshold
+        assessments = run.assessments[change.id]
+        best = max((assessments[item.document_id].score for item in candidates), default=None)
+        reason = f'必要性の最高値 {best} がしきい値 {threshold} 以下' if best is not None else '検索候補なし'
+        run.issues.append(f'{change.summary}: {reason}。入力や検索範囲を確認してください。')
+        message = f'「{change.summary}」：{reason}。自動で追加探索せず、入力や検索範囲の確認が必要です。'
+        await self.report(project, run, message)
+
+    async def report_selection(self, project: Project, run: Run, change: Change, selected: str, source: str) -> None:
+        run.selections[change.id] = selected
+        path = run.documents[selected].file_path
+        score = run.assessments[change.id][selected].score
+        message = (f'「{change.summary}」：{path} を選定。{source}必要性の最高値 {score} が'
+                   f'しきい値 {self.settings.necessity_threshold} を超えたため、追加探索せず修正案を作成します。')
         await self.report(project, run, message)
 
     async def evaluate_one(self, project: Project, run: Run, change, candidate) -> None:
@@ -406,6 +470,7 @@ class Workflow:
             run.extraction_warnings = []
             if run.kind == 'extract':
                 run.extraction_draft = None
+                run.evidence_candidates.clear()
                 run.progress = []
             else:
                 run.progress.append(f'再実行（{run.attempt} 回目）：取得・判断済みの結果を再利用します。')

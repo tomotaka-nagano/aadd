@@ -55,6 +55,8 @@ def test_static_application(client):
     response = client.get('/')
     assert response.status_code == 200
     assert '変更要求' in response.text
+    assert 'data-phase="changes"><span class="step-number">2</span>要件抽出</button>' in response.text
+    assert '<h1 id="changes-heading">要件抽出</h1>' in response.text
     assert '<title>AI aided design environment.</title>' in response.text
     assert '<span>AI aided design environment.</span>' in response.text
     assert 'brand-caption' not in response.text

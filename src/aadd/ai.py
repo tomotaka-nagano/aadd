@@ -30,7 +30,8 @@ SYSTEM = (
     '要求にない仕様や数値を推測・追加しないでください。'
 )
 EXTRACT = (
-    SYSTEM + '変更要求に記載された粒度のまま、変更前と変更後を箇条書きの項目に分離してください。'
+    SYSTEM + '変更要求と添付資料から、対象コントローラーの要件を入力に記載された粒度のまま抽出してください。'
+    '独立して確認できる要件ごとに1項目とし、summaryには要件の概要、beforeとafterには対応する変更前後の挙動・仕様を記載してください。'
     '入力JSONのtarget_rolesは、対象コントローラーの役割・責務と変更開発のスコープを定義する参照情報です。'
     'この役割・責務に関係する変更だけを抽出し、他のコントローラーやユニット内部など範囲外の変更は含めないでください。'
     '複数の責務にまたがる要求は、対象コントローラーが担う部分だけを、要求に記載された粒度のまま抽出してください。'
@@ -162,7 +163,7 @@ def document_partitions(text: str, level: int, protected: re.Pattern[str] | None
             return
     split = split_midpoint(text, protected)
     if not split:
-        raise ServiceError('仕様書を分割してもAIのトークン上限に収まりません。変更内容を絞ってください。')
+        raise ServiceError('仕様書を分割してもAIのトークン上限に収まりません。要件を絞ってください。')
     yield 7, text[:split]
     yield 7, text[split:]
 

@@ -137,6 +137,7 @@ class Run(BaseModel):
     stage: str = 'queued'
     created_at: str = Field(default_factory=timestamp)
     changes: list[Change] = Field(default_factory=list)
+    evidence_candidates: dict[str, list[Candidate]] = Field(default_factory=dict)
     candidates: dict[str, list[Candidate]] = Field(default_factory=dict)
     documents: dict[str, Snapshot] = Field(default_factory=dict)
     assessments: dict[str, dict[str, Assessment]] = Field(default_factory=dict)

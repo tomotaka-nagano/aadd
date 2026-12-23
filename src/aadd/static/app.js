@@ -7,10 +7,10 @@ const state = { project: null, files: [], dirty: false, pending: false, phase: '
   specVersions: null, specVersionsLoading: true };
 const statusNames = { draft: '入力済み', running: '処理中', completed: '完了', review: '要確認', failed: '失敗', interrupted: '中断' };
 const stageNames = { queued: '開始待ち', preparing_extraction: '変更要求と添付資料を準備中',
-  extracting: '変更内容を抽出中 (LLM への問い合わせ)', searching: 'ナレッジベースで修正対象の仕様書を検索中',
+  extracting: '要件を抽出中 (LLM への問い合わせ)', searching: 'ナレッジベースで修正対象の仕様書を検索中',
   checking_search_query: '既存仕様の検索語をマスク確認中', searching_requirements: 'ナレッジベースで既存仕様を検索中',
   fetching_requirements: 'ナレッジベースから既存仕様を取得・マスク中',
-  refining_requirements: '既存仕様に照らして変更内容を整理中 (LLM への問い合わせ)',
+  refining_requirements: '既存仕様に照らして要件を整理中 (LLM への問い合わせ)',
   assessing: '修正必要性を判断中', generating: '修正案を生成中',
   finished: '完了', awaiting_confirmation: '確認待ち' };
 
@@ -177,7 +177,7 @@ function resetProject() {
   $('#delete-project').hidden = true;
   $('#request-heading').textContent = '変更要求';
   $('#request-meta').textContent = '';
-  $('#extract-button span').textContent = '変更内容を抽出';
+  $('#extract-button span').textContent = '要件を抽出';
   $('#attachment-warnings').replaceChildren();
   $('#change-list').replaceChildren();
   renderFiles();
@@ -192,7 +192,7 @@ function renderProject() {
   $('#request-text').value = project.request;
   $('#request-meta').textContent = `作成 ${dateLabel(project.created_at)}`;
   $('#delete-project').hidden = false;
-  $('#extract-button span').textContent = '再抽出';
+  $('#extract-button span').textContent = '要件を再抽出';
   $('#revision').textContent = `版 ${project.revision} / ${project.changes.length} 件`;
   renderSpecVersions();
   renderFiles();
@@ -235,13 +235,17 @@ function markDirty() {
   controls();
 }
 
-function appendChange(change) {
+function appendChange(change, evidence = []) {
   const fragment = $('#change-template').content.cloneNode(true);
   const row = fragment.querySelector('.change-item');
   row.dataset.id = change.id;
   for (const field of ['summary', 'before', 'after', 'sources', 'unknowns']) {
     const value = change[field];
     row.querySelector(`[data-field="${field}"]`).value = Array.isArray(value) ? value.join('\n') : value || '';
+  }
+  if (evidence?.length) {
+    const paths = evidence.map((item) => item.file_path).join('、');
+    row.append(node('p', 'muted', `要件整理の根拠（抽出時）：${paths}`));
   }
   row.querySelector('.remove-change').addEventListener('click', () => { row.remove(); renumber(); markDirty(); });
   row.addEventListener('input', markDirty);
@@ -255,7 +259,11 @@ function renumber() {
 
 function renderChanges() {
   $('#change-list').replaceChildren();
-  state.project.changes.forEach(appendChange);
+  const extraction = state.project.runs.findLast((run) => run.kind === 'extract' && run.status === 'completed');
+  const evidence = extraction?.evidence_candidates || {};
+  for (const change of state.project.changes) {
+    appendChange(change, Object.hasOwn(evidence, change.id) ? evidence[change.id] : []);
+  }
   renderExtractionStatus();
 }
 
@@ -275,8 +283,8 @@ function renderExtractionStatus() {
       ...warnings.map((message) => node('p', '', message)));
   } else if (!state.project.changes.length) {
     status.textContent = last?.kind === 'extract' && last.status === 'completed'
-      ? 'このコントローラーの役割に該当する変更は見つかりませんでした。'
-      : '変更内容はまだありません。';
+      ? 'このコントローラーの役割に該当する要件は見つかりませんでした。'
+      : '要件はまだありません。';
   }
   if (last?.kind === 'extract' && ['failed', 'interrupted'].includes(last.status)) {
     status.hidden = false;
@@ -296,8 +304,8 @@ function renderDraft(changes) {
   draft.hidden = !changes;
   draft.replaceChildren();
   if (!changes) return;
-  draft.append(node('h2', '', '現時点の整理案（暫定・編集不可）'));
-  if (!changes.length) draft.append(node('p', '', '現時点では対象の変更はありません。'));
+  draft.append(node('h2', '', '現時点の要件案（暫定・編集不可）'));
+  if (!changes.length) draft.append(node('p', '', '現時点では対象の要件はありません。'));
   for (const change of changes) {
     const item = node('article');
     item.append(node('h3', '', change.summary));
@@ -340,8 +348,8 @@ function collectChanges() {
 
 async function saveChanges() {
   const changes = collectChanges();
-  if (!changes.length) throw new Error('変更項目を1件以上入力してください。');
-  if (!$('#changes-form').reportValidity()) throw new Error('変更概要を入力してください。');
+  if (!changes.length) throw new Error('要件を1件以上入力してください。');
+  if (!$('#changes-form').reportValidity()) throw new Error('要件の概要を入力してください。');
   const project = await api(`/api/projects/${state.project.id}/changes`, jsonOptions('PUT', { revision: state.project.revision, changes }));
   state.project = project;
   state.dirty = false;
@@ -447,12 +455,12 @@ function renderRunStatus(selector, run) {
 
 function renderGenerationCounts(run) {
   const count = Object.values(run.assessments).reduce((total, items) => total + Object.keys(items).length, 0);
-  $('#generation-counts').textContent = `${run.changes.length} 変更 / ${count} 件の判断 / ${Object.keys(run.proposals).length} 件の修正案`;
+  $('#generation-counts').textContent = `${run.changes.length} 件の要件 / ${count} 件の判断 / ${Object.keys(run.proposals).length} 件の修正案`;
 }
 
 function renderIssues(run) {
   const issues = $('#run-issues');
-  if (run.revision !== state.project.revision) issues.append(node('p', '', 'この結果は過去の版です。変更内容は更新されています。'));
+  if (run.revision !== state.project.revision) issues.append(node('p', '', 'この結果は過去の版です。要件は更新されています。'));
   issues.append(...run.issues.map((message) => node('p', '', message)));
   if (['review', 'failed', 'interrupted'].includes(run.status) && run.revision === state.project.revision) {
     const retry = node('button', 'button secondary');
@@ -491,26 +499,38 @@ function renderDocument() {
 
 function renderCandidates(run) {
   const container = $('#candidate-results');
-  if (!Object.keys(run.candidates).length) return;
+  const evidence = run.evidence_candidates || {};
+  if (!Object.keys(run.candidates).length && !Object.keys(evidence).length) return;
   container.append(node('h2', '', '選定結果'));
   for (const change of run.changes) {
-    if (!(change.id in run.candidates)) continue;
+    const matches = Object.hasOwn(run.candidates, change.id) ? run.candidates[change.id] : undefined;
+    const grounds = Object.hasOwn(evidence, change.id) ? evidence[change.id] : undefined;
+    if (!matches && !grounds) continue;
     const group = node('details', 'candidate-group');
     group.append(node('summary', '', change.summary));
     const scroll = node('div', 'table-scroll');
     const table = node('table');
     const head = node('thead');
     const header = node('tr');
-    ['仕様書', '修正必要性', '検索関連度', '選定'].forEach((label) => header.append(node('th', '', label)));
+    ['仕様書', '候補の出どころ', '修正必要性', '検索関連度', '選定'].forEach((label) => header.append(node('th', '', label)));
     head.append(header);
     const body = node('tbody');
-    const candidates = [...run.candidates[change.id]].sort((left, right) => (run.assessments[change.id]?.[right.document_id]?.score || 0) - (run.assessments[change.id]?.[left.document_id]?.score || 0));
+    const byId = (items = []) => new Map(items.map((item) => [item.document_id, item]));
+    const searchResults = byId(matches);
+    const evidenceResults = byId(grounds);
+    const assessments = run.assessments[change.id] || {};
+    const candidates = [...new Map([...evidenceResults, ...searchResults]).values()].sort(
+      (left, right) => (assessments[right.document_id]?.score ?? -1) - (assessments[left.document_id]?.score ?? -1));
     for (const item of candidates) {
       const chosen = run.selections[change.id] === item.document_id;
-      const score = run.assessments[change.id]?.[item.document_id]?.score;
+      const score = assessments[item.document_id]?.score;
+      const search = searchResults.get(item.document_id);
+      const origin = [evidenceResults.has(item.document_id) ? '要件整理の根拠' : '', search ? 'KB 検索' : ''].filter(Boolean);
       const row = node('tr', chosen ? 'selected' : '');
-      row.append(node('td', '', item.file_path), node('td', '', score === undefined ? '未評価' : `${(score * 100).toFixed(1)}%`),
-        node('td', '', item.max_score.toFixed(3)), node('td', 'selected-mark', chosen ? '対象' : ''));
+      row.append(node('td', '', item.file_path), node('td', '', origin.join('・')),
+        node('td', '', score === undefined ? '未評価' : `${(score * 100).toFixed(1)}%`),
+        node('td', '', search ? search.max_score.toFixed(3) : '—'),
+        node('td', 'selected-mark', chosen ? `対象（${search ? 'KB 検索' : '整理根拠から選定'}）` : ''));
       body.append(row);
     }
     table.append(head, body);
@@ -581,7 +601,7 @@ $('#close-mask-preview').addEventListener('click', () => {
 $('#request-form').addEventListener('submit', (event) => {
   event.preventDefault();
   action(async () => {
-    if (state.project && !confirm('変更内容を再抽出しますか？現在の変更内容は置き換わります。')) return;
+    if (state.project && !confirm('要件を再抽出しますか？現在の要件は置き換わります。')) return;
     if (!state.project) {
       state.project = await api('/api/projects', { method: 'POST', body: requestData(true) });
       state.files = [];

@@ -254,7 +254,9 @@ async def test_extract_includes_roles_as_separate_scope(monkeypatch, role_settin
     assert data['target_roles'] == role_settings.target_roles_file.read_text(encoding='utf-8').strip()
     assert data['request'] == project.request
     assert data['attachments'][0]['text'] == '詳細の変更要求'
-    assert method.call_args.kwargs['system_prompt'] == PLAN_EXTRACT
+    prompt = method.call_args.kwargs['system_prompt']
+    assert prompt == PLAN_EXTRACT
+    assert '独立して確認できる要件ごとに1項目' in prompt
     assert '範囲外の変更は含めない' in PLAN_EXTRACT
     assert '役割記述は変更要求ではありません' in PLAN_EXTRACT
 

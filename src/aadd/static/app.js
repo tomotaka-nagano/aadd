@@ -297,7 +297,14 @@ function questionEditor(question, saved, update) {
     update();
   });
   refresh();
-  return { group, question, read };
+  function confirmAnswer(value) {
+    const index = question.options.indexOf(value);
+    picker.value = index < 0 ? 'text' : String(index);
+    text.value = index < 0 ? value : '';
+    apply.setAttribute('aria-pressed', 'true');
+    refresh();
+  }
+  return { group, question, read, confirmAnswer };
 }
 
 function renderReadiness(row) {
@@ -333,7 +340,8 @@ function renderChatProposal(row, chat, status, update) {
   if (!chat.proposal) return;
   const { wording, base } = chat.proposal;
   const fields = Object.keys(wordingLabels).filter((field) => wording[field] !== base[field]);
-  if (!fields.length) return;
+  const answers = wording.clarification_answers || [];
+  if (!fields.length && !answers.length) return;
   const apply = node('button', 'button secondary', '推敲案を反映');
   apply.type = 'button';
   apply.addEventListener('click', () => {
@@ -342,12 +350,16 @@ function renderChatProposal(row, chat, status, update) {
       return;
     }
     for (const field of fields) row.querySelector(`[data-field="${field}"]`).value = wording[field] ?? '';
+    const editors = changeQuestions.get(row);
+    for (const { index, value } of answers) editors[index].confirmAnswer(value);
     chat.proposal = null;
     renderChatProposal(row, chat, status, update);
     status.textContent = '推敲案を要件欄に反映しました。変更を残すには保存してください。';
     update();
   });
-  panel.append(...fields.map((field) => node('p', '', `提案・${wordingLabels[field]}：${wording[field] || '（未記載）'}`)), apply);
+  panel.append(...fields.map((field) => node('p', '', `提案・${wordingLabels[field]}：${wording[field] || '（未記載）'}`)),
+    ...answers.map(({ index, value }) => node('p', '', `提案・確認質問への回答：${base.questions[index].prompt} → ${value}`)),
+    apply);
 }
 
 function setupRequirementChat(row, change, update) {
@@ -386,7 +398,8 @@ function setupRequirementChat(row, change, update) {
       addChatTurn(log, turn);
       renderChatProposal(row, chat, status, update);
       input.value = '';
-      status.textContent = '';
+      status.textContent = row.dataset.ready === 'true' ? '' :
+        'この要件はまだ保留です。推敲案があれば反映し、残っている保留理由を確認してください。';
     } catch (error) {
       status.textContent = error.message;
     }

@@ -161,6 +161,11 @@ async def chat_about_requirement(project_id: str, change_id: str, body: Requirem
         reply = await workflow.ai.chat_about_requirement(body)
     except ServiceError as error:
         raise HTTPException(502, str(error)) from error
+    if reply.proposal:
+        try:
+            reply.proposal.validate_answers_for(body.draft)
+        except ValueError as error:
+            raise HTTPException(502, str(error)) from error
     check_chat_target(await asyncio.to_thread(store.get, project_id), change_id, body)
     return reply
 

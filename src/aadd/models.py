@@ -118,10 +118,22 @@ class RunRequest(BaseModel):
     revision: int = Field(ge=0)
 
 
+class ProposedClarificationAnswer(BaseModel):
+    index: int = Field(ge=0, lt=12, strict=True)
+    value: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+
+
 class RequirementWording(BaseModel):
     summary: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
     before: str | None = Field(max_length=12000)
     after: str | None = Field(max_length=12000)
+    clarification_answers: list[ProposedClarificationAnswer] = Field(default_factory=list, max_length=12)
+
+    def validate_answers_for(self, draft: Change) -> None:
+        indexes = {answer.index for answer in self.clarification_answers}
+        if (len(indexes) != len(self.clarification_answers)
+                or any(index >= len(draft.questions) for index in indexes)):
+            raise ValueError('推敲案の回答に対応する確認質問を特定できません。')
 
 
 ChatMessage = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]

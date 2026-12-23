@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from aadd.config import Settings
 from aadd.external import ServiceError
 from aadd.knowledge_base import KnowledgeBase
-from aadd.models import Candidate, Change
+from aadd.models import Candidate, Change, SpecSelection
 
 
 CANDIDATE = Candidate(document_id='a', file_path='仕様/spec.MD', title='Spec', max_score=0.8)
@@ -78,6 +78,35 @@ async def test_search_uses_mcp_and_preserves_filters(url, structured, candidate_
 def test_candidate_limit_rejects_out_of_range_values(candidate_limit):
     with pytest.raises(ValidationError, match='candidate_limit'):
         Settings(candidate_limit=candidate_limit)
+
+
+async def test_version_catalog_uses_find_documents_and_rejects_incomplete_results():
+    path = 'path/to/spec/UPK/1.1201.001/spec.md'
+    transport, requests = protocol_transport({'documents': [{'file_path': path}], 'total': 1})
+    assert await KnowledgeBase(Settings(), transport).versioned_paths() == [path]
+    messages = [json.loads(request.content) for request in requests if request.method == 'POST']
+    call = next(message['params'] for message in messages if message['method'] == 'tools/call')
+    assert call['name'] == 'find_documents'
+    assert call['arguments']['pattern_type'] == 'regex'
+    transport, _ = protocol_transport({'documents': [{'file_path': path}], 'total': 2})
+    with pytest.raises(ServiceError, match='すべて取得できませんでした'):
+        await KnowledgeBase(Settings(), transport).versioned_paths()
+
+
+async def test_pinned_search_replaces_config_filters_and_rejects_other_paths():
+    path = 'path/to/spec/UPK/1.1201.001/spec.md'
+    selection = SpecSelection(version='latest', paths=[path])
+    item = CANDIDATE.model_copy(update={'file_path': path})
+    transport, requests = protocol_transport({'documents': [item.model_dump()]})
+    settings = Settings(scope_paths=['new/'], exclude_paths=['path/'])
+    assert await KnowledgeBase(settings, transport).search_query('変更', selection=selection) == [item]
+    messages = [json.loads(request.content) for request in requests if request.method == 'POST']
+    arguments = next(message['params']['arguments'] for message in messages if message['method'] == 'tools/call')
+    assert arguments['scope_paths'] == [path]
+    assert arguments['exclude_paths'] is None
+    transport, _ = protocol_transport({'documents': [CANDIDATE.model_dump()]})
+    with pytest.raises(ServiceError, match='検索対象外'):
+        await KnowledgeBase(settings, transport).search_query('変更', selection=selection)
 
 
 @pytest.mark.parametrize('encoding', ['text', 'base64'])

@@ -7,7 +7,7 @@ import pytest
 from aadd.config import Settings, load_settings
 from aadd.external import ServiceError
 from aadd.models import Assessment, Candidate, Change, ChangeUpdate, Extraction, ExtractionPlan, Generated, Project
-from aadd.models import Refinement, Snapshot, SpecificationSearch
+from aadd.models import Refinement, Snapshot, SpecificationSearch, SpecSelection
 from aadd.storage import Conflict, Store
 from aadd.workflow import Workflow, choose, markdown_diff, update_changes
 
@@ -47,7 +47,10 @@ class FakeKB:
     def __init__(self):
         self.downloaded = []
 
-    async def search(self, change):
+    async def versioned_paths(self):
+        return ['spec/upk/1.0000.001/a.md']
+
+    async def search(self, change, *, selection=None):
         return [Candidate(document_id=key, file_path=f'{key}.md', title=key, max_score=0.8) for key in ['a', 'b']]
 
     async def download(self, candidate):
@@ -92,17 +95,24 @@ class RefiningKB(FakeKB):
     def __init__(self):
         super().__init__()
         self.queries = []
+        self.selections = []
 
-    async def search_query(self, query):
+    async def search_query(self, query, *, selection=None):
         self.queries.append(query)
+        self.selections.append(selection)
         return [Candidate(document_id=key, file_path=f'{key}.md', title=key, max_score=0.8)
                 for key in [query, 'shared']]
+
+    async def search(self, change, *, selection=None):
+        self.selections.append(selection)
+        return await super().search(change, selection=selection)
 
 
 async def test_requirement_refinement_has_bounded_rounds_and_does_not_seed_generation(tmp_path, capsys):
     ai, kb = RefiningAI(), RefiningKB()
     store = Store(tmp_path)
-    project = store.create(Project(title='Test', request='変更'))
+    selection = SpecSelection(version='latest', paths=['spec/upk/1.0000.001/a.md'])
+    project = store.create(Project(title='Test', request='変更', spec_selection=selection))
     engine = Workflow(store, Settings(), ai, kb)
     run = await engine.start(project.id, 'extract', 0)
     await finish(engine)
@@ -117,6 +127,7 @@ async def test_requirement_refinement_has_bounded_rounds_and_does_not_seed_gener
     generation = await engine.start(project.id, 'generate', 1)
     await finish(engine)
     assert kb.downloaded[-2:] == ['a', 'b']
+    assert kb.selections == [selection] * 7
     assert store.find_run(generation.id)[1].status == 'completed'
     logs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [line['run_id'] for line in logs] == [run.id, generation.id]
@@ -148,7 +159,7 @@ async def test_requirement_refinement_obeys_toml_limits(tmp_path, monkeypatch, r
 
 async def test_requirement_refinement_without_kb_keeps_draft_with_warning(tmp_path):
     class UnavailableKB(RefiningKB):
-        async def search_query(self, query):
+        async def search_query(self, query, *, selection=None):
             raise ServiceError('KB offline')
 
     ai = RefiningAI()
@@ -211,7 +222,7 @@ async def test_extraction_progress_exposes_draft_and_file_before_refinement_fini
             })
 
     class CheckingKB(RefiningKB):
-        async def search_query(self, query):
+        async def search_query(self, query, *, selection=None):
             _, active = store.find_run(run.id)
             assert active.stage == 'searching_requirements'
             assert active.progress[-1] == 'ナレッジベースで既存仕様を検索中'
@@ -303,7 +314,7 @@ async def test_partial_assessment_stops_generation_then_resumes(tmp_path):
 
 async def test_no_candidates_requires_review(tmp_path):
     class EmptyKB(FakeKB):
-        async def search(self, change):
+        async def search(self, change, *, selection=None):
             return []
 
     store = Store(tmp_path)
@@ -354,7 +365,7 @@ async def test_generation_progress_distinguishes_concurrent_download_and_assessm
     downloading, assessing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     class WaitingKB(FakeKB):
-        async def search(self, change):
+        async def search(self, change, *, selection=None):
             _, active = store.find_run(run.id)
             assert active.stage == 'searching'
             assert active.progress[-1] == 'ナレッジベースで修正対象の仕様書を検索中'

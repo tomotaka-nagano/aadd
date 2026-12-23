@@ -9,6 +9,7 @@ import pytest
 
 from aadd.ai import AI, EXTRACT
 from aadd.config import Settings
+from aadd.external import ServiceError
 from aadd.main import create_app
 from aadd.models import Change, Extraction, MaskPreview, Project, Run
 from aadd.redactor import Redactor
@@ -62,7 +63,9 @@ def test_static_application(client):
 
 
 def test_create_edit_and_delete(client):
-    response = client.post('/api/projects', data={'request': '変更要求'}, files={'files': ('input.md', b'# spec')})
+    assert client.post('/api/spec-versions/refresh').status_code == 200
+    response = client.post('/api/projects', data={'request': '変更要求', 'spec_version': 'latest'},
+                           files={'files': ('input.md', b'# spec')})
     assert response.status_code == 201
     project = response.json()
     assert project['attachments'][0]['text'] == '# spec'
@@ -73,6 +76,55 @@ def test_create_edit_and_delete(client):
     assert client.get('/api/projects').json()[0]['id'] == project['id']
     assert client.delete(f'/api/projects/{project["id"]}').status_code == 204
     assert client.get(f'/api/projects/{project["id"]}').status_code == 404
+
+
+def test_spec_versions_are_scanned_only_on_refresh_and_projects_keep_their_paths(tmp_path):
+    settings = Settings(data_dir=tmp_path, scope_paths=['path/to/'], exclude_paths=['path/to/internal/'])
+    kb = FakeKB()
+    paths = [
+        'path/to/specA/UPK/1.0000.001/specA_func1.md',
+        'path/to/specA/upk/1.1201.001/specA_func1.md',
+        'path/to/folder1/specB/upk/1.1201.001/specB_func1.md',
+        'path/to/folder1/specB/upk/0.9246.002/specB_func1.md',
+    ]
+    kb.versioned_paths = AsyncMock(return_value=[*paths, 'outside/upk/9.0.0/a.md', 'path/to/internal/upk/8.0.0/a.md'])
+
+    with TestClient(create_app(settings, ai=FakeAI(), kb=kb)) as client:
+        assert client.get('/api/spec-versions').json() == {'versions': [], 'fetched_at': None}
+        assert client.post('/api/projects', data={'request': '変更', 'spec_version': 'latest'}).status_code == 409
+        kb.versioned_paths.assert_not_awaited()
+        response = client.post('/api/spec-versions/refresh')
+        assert response.status_code == 200
+        catalog = response.json()
+        assert catalog['versions'] == ['1.1201.001', '1.0000.001', '0.9246.002']
+        assert catalog['fetched_at']
+
+    with TestClient(create_app(settings, ai=FakeAI(), kb=kb)) as client:
+        assert client.get('/api/spec-versions').json() == catalog
+        assert client.post('/api/projects', data={'request': '変更'}).status_code == 422
+        assert client.post('/api/projects', data={'request': '変更', 'spec_version': '9.0.0'}).status_code == 422
+        saved = []
+        for version, expected in [('latest', [1, 2]), ('1.0000.001', [0, 3]), ('0.9246.002', [3])]:
+            response = client.post('/api/projects', data={'request': '変更', 'spec_version': version})
+            assert response.status_code == 201
+            project = response.json()
+            assert project['spec_selection']['version'] == version
+            assert set(project['spec_selection']['paths']) == {paths[i] for i in expected}
+            saved.append(project)
+        kb.versioned_paths.assert_awaited_once()
+        kb.versioned_paths.side_effect = ServiceError('KB接続エラー')
+        assert client.post('/api/spec-versions/refresh').status_code == 502
+        assert client.get('/api/spec-versions').json() == catalog
+        kb.versioned_paths.side_effect = None
+        kb.versioned_paths.return_value = [*paths, 'path/to/specA/upk/2.0.0/specA_func1.md']
+        assert client.post('/api/spec-versions/refresh').json()['versions'][0] == '2.0.0'
+        project = saved[0]
+        assert client.get(f'/api/projects/{project["id"]}').json()['spec_selection'] == project['spec_selection']
+
+    other = settings.model_copy(update={'scope_paths': ['other/']})
+    with TestClient(create_app(other, ai=FakeAI(), kb=kb)) as client:
+        assert client.get('/api/spec-versions').json() == {'versions': [], 'fetched_at': None}
+    assert kb.versioned_paths.await_count == 3
 
 
 def test_invalid_input_and_origin(client):
@@ -174,7 +226,8 @@ def test_preview_unsaved_request_and_attachment_without_persisting(preview_clien
 
 def test_preview_saved_project_leaves_changes_and_runs_untouched(preview_client):
     client, ai, _ = preview_client
-    project = client.post('/api/projects', data={'request': '秘密社の仕様を変更'}).json()
+    assert client.post('/api/spec-versions/refresh').status_code == 200
+    project = client.post('/api/projects', data={'request': '秘密社の仕様を変更', 'spec_version': 'latest'}).json()
     before = client.get(f'/api/projects/{project["id"]}').json()
     response = client.post(f'/api/projects/{project["id"]}/extraction-previews', json={'revision': 0})
     assert response.status_code == 200

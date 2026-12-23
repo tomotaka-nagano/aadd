@@ -9,15 +9,25 @@ import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import CallToolResult, TextContent
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from aadd.config import Settings
 from aadd.external import ServiceError, call_service
-from aadd.models import Candidate, Change, Snapshot
+from aadd.models import Candidate, Change, Snapshot, SpecSelection
+from aadd.spec_versions import UPK_MARKDOWN
 
 
 class SearchResponse(BaseModel):
     documents: list[Candidate]
+
+
+class FoundDocument(BaseModel):
+    file_path: str
+
+
+class FindResponse(BaseModel):
+    documents: list[FoundDocument]
+    total: int
 
 
 def tool_data(result: CallToolResult) -> dict[str, Any]:
@@ -66,16 +76,30 @@ class KnowledgeBase:
         except (ValueError, TypeError) as error:
             raise ServiceError('ナレッジベースのMCP応答を読み取れません。KBのログを確認してください。') from error
 
-    async def search(self, change: Change) -> list[Candidate]:
-        return await self.search_query('\n'.join(filter(None, [change.summary, change.before, change.after])))
+    async def versioned_paths(self) -> list[str]:
+        data = await self.call_tool('find_documents', {'pattern': UPK_MARKDOWN, 'pattern_type': 'regex'})
+        try:
+            result = FindResponse.model_validate(data)
+        except ValidationError as error:
+            raise ServiceError('ナレッジベースの版一覧の応答形式が不正です。') from error
+        if result.total != len(result.documents):
+            raise ServiceError('ナレッジベースから版一覧をすべて取得できませんでした。')
+        return [doc.file_path for doc in result.documents]
 
-    async def search_query(self, query: str) -> list[Candidate]:
+    async def search(self, change: Change, *, selection: SpecSelection | None = None) -> list[Candidate]:
+        query = '\n'.join(filter(None, [change.summary, change.before, change.after]))
+        return await self.search_query(query, selection=selection)
+
+    async def search_query(self, query: str, *, selection: SpecSelection | None = None) -> list[Candidate]:
         payload = {'query': query, 'limit': self.settings.candidate_limit, 'mode': self.settings.search_mode,
-                   'scope_paths': self.settings.scope_paths or None,
-                   'exclude_paths': self.settings.exclude_paths or None}
+                   'scope_paths': selection.paths if selection else self.settings.scope_paths or None,
+                   'exclude_paths': None if selection else self.settings.exclude_paths or None}
         result = SearchResponse.model_validate(await self.call_tool('search_documents', payload))
         documents = {}
+        allowed = set(selection.paths) if selection else None
         for item in result.documents:
+            if allowed is not None and item.file_path not in allowed:
+                raise ServiceError('検索対象外の仕様書がナレッジベースから返されました。')
             if PurePosixPath(item.file_path).suffix.lower() == '.md':
                 if item.document_id not in documents or item.max_score > documents[item.document_id].max_score:
                     documents[item.document_id] = item

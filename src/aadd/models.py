@@ -150,6 +150,11 @@ class Run(BaseModel):
     attempt: int = Field(default=1, ge=1)
 
 
+class SpecSelection(BaseModel):
+    version: str
+    paths: list[str] = Field(min_length=1)
+
+
 class Project(BaseModel):
     id: str = Field(default_factory=identifier)
     title: str
@@ -157,5 +162,6 @@ class Project(BaseModel):
     created_at: str = Field(default_factory=timestamp)
     revision: int = 0
     attachments: list[Attachment] = Field(default_factory=list)
+    spec_selection: SpecSelection | None = None
     changes: list[Change] = Field(default_factory=list)
     runs: list[Run] = Field(default_factory=list)

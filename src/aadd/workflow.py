@@ -187,7 +187,7 @@ class Workflow:
                 else:
                     run.stage = 'searching_requirements'
                     await self.report(project, run, 'ナレッジベースで既存仕様を検索中')
-                    documents = await self.kb.search_query(query)
+                    documents = await self.kb.search_query(query, selection=project.spec_selection)
                     if not documents:
                         warnings.append('検索に一致する既存仕様が見つかりませんでした。')
                     results.append([(candidate, query) for candidate in documents])
@@ -307,7 +307,7 @@ class Workflow:
             if change.id not in run.candidates:
                 run.stage = 'searching'
                 await self.report(project, run, 'ナレッジベースで修正対象の仕様書を検索中')
-                run.candidates[change.id] = await self.kb.search(change)
+                run.candidates[change.id] = await self.kb.search(change, selection=project.spec_selection)
                 await self.checkpoint(project, run)
             await self.evaluate_candidates(project, run, change)
         except Exception as error:

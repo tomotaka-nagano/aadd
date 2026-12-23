@@ -3,7 +3,8 @@
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
 const state = { project: null, files: [], dirty: false, pending: false, phase: 'request',
-  selectedRun: null, selectedProposal: null, document: 'diff', epoch: 0, projects: [] };
+  selectedRun: null, selectedProposal: null, document: 'diff', epoch: 0, projects: [],
+  specVersions: null, specVersionsLoading: true };
 const statusNames = { draft: '入力済み', running: '処理中', completed: '完了', review: '要確認', failed: '失敗', interrupted: '中断' };
 const stageNames = { queued: '開始待ち', preparing_extraction: '変更要求と添付資料を準備中',
   extracting: '変更内容を抽出中 (LLM への問い合わせ)', searching: 'ナレッジベースで修正対象の仕様書を検索中',
@@ -68,7 +69,9 @@ async function action(operation) {
 
 function controls() {
   const busy = state.pending || running();
-  $('#extract-button').disabled = busy;
+  $('#extract-button').disabled = busy || (!state.project && !state.specVersions?.versions.length);
+  $('#spec-version').disabled = busy || Boolean(state.project) || !state.specVersions?.versions.length;
+  $('#refresh-spec-versions').disabled = busy || state.specVersionsLoading;
   $('#mask-button').disabled = busy;
   $$('#file-list button').forEach((button) => { button.disabled = state.pending; });
   $('#change-fields').disabled = busy;
@@ -94,6 +97,37 @@ function phase(name) {
 
 function dateLabel(value) {
   return new Intl.DateTimeFormat('ja-JP', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(value));
+}
+
+function renderSpecVersions() {
+  const saved = state.project?.spec_selection;
+  $('#spec-version-picker').hidden = Boolean(state.project);
+  $('#saved-spec-version').hidden = !state.project;
+  $('#saved-spec-version').textContent = `対象の仕様書バージョン：${saved ? versionLabel(saved.version) : '未固定（従来設定）'}`;
+  const select = $('#spec-version');
+  const previous = select.value;
+  const { versions, fetched_at: fetchedAt } = state.specVersions || { versions: [], fetched_at: null };
+  select.replaceChildren(...(versions.length
+    ? ['latest', ...versions].map((version) => new Option(versionLabel(version), version))
+    : [new Option('選択できる版がありません', '')]));
+  if (['latest', ...versions].includes(previous) && versions.length) select.value = previous;
+  $('#refresh-spec-versions').textContent = fetchedAt ? '版一覧を再取得' : '版一覧を取得';
+  const fetchedLabel = fetchedAt ? `最終取得：${new Date(fetchedAt).toLocaleString('ja-JP')}` : '';
+  $('#spec-version-status').textContent = fetchedAt
+    ? `${fetchedLabel}${versions.length ? '' : '（対象の版付き仕様書はありません）'}`
+    : '版一覧を取得してから対象版を選択してください。';
+  controls();
+}
+
+function versionLabel(version) {
+  return version === 'latest' ? '最新版' : version;
+}
+
+async function refreshSpecVersions() {
+  const status = $('#spec-version-status');
+  status.textContent = 'KB から版一覧を取得中です。';
+  try { state.specVersions = await api('/api/spec-versions/refresh', { method: 'POST' }); }
+  finally { renderSpecVersions(); }
 }
 
 async function loadHistory() {
@@ -147,6 +181,7 @@ function resetProject() {
   $('#attachment-warnings').replaceChildren();
   $('#change-list').replaceChildren();
   renderFiles();
+  renderSpecVersions();
   notice();
   phase('request');
   loadHistory().catch((error) => notice(error.message));
@@ -159,6 +194,7 @@ function renderProject() {
   $('#delete-project').hidden = false;
   $('#extract-button span').textContent = '再抽出';
   $('#revision').textContent = `版 ${project.revision} / ${project.changes.length} 件`;
+  renderSpecVersions();
   renderFiles();
   renderChanges();
   renderResults();
@@ -484,9 +520,10 @@ function renderCandidates(run) {
   }
 }
 
-function requestData() {
+function requestData(includeVersion = false) {
   const data = new FormData();
   data.append('request', $('#request-text').value);
+  if (includeVersion) data.append('spec_version', $('#spec-version').value);
   state.files.forEach((file) => data.append('files', file));
   return data;
 }
@@ -536,6 +573,7 @@ async function previewMask() {
 }
 
 $('#mask-button').addEventListener('click', () => action(previewMask));
+$('#refresh-spec-versions').addEventListener('click', () => action(refreshSpecVersions));
 $('#close-mask-preview').addEventListener('click', () => {
   clearMaskPreview();
   $('#mask-button').focus();
@@ -545,9 +583,10 @@ $('#request-form').addEventListener('submit', (event) => {
   action(async () => {
     if (state.project && !confirm('変更内容を再抽出しますか？現在の変更内容は置き換わります。')) return;
     if (!state.project) {
-      state.project = await api('/api/projects', { method: 'POST', body: requestData() });
+      state.project = await api('/api/projects', { method: 'POST', body: requestData(true) });
       state.files = [];
       state.dirty = false;
+      renderProject();
       await loadHistory();
     }
     clearMaskPreview();
@@ -618,6 +657,9 @@ window.addEventListener('beforeunload', (event) => {
 async function initialize() {
   refreshIcons();
   controls();
+  api('/api/spec-versions').then((versions) => { state.specVersions = versions; })
+    .catch((error) => notice(error.message))
+    .finally(() => { state.specVersionsLoading = false; renderSpecVersions(); });
   try {
     const health = await api('/api/health');
     $('#connection').textContent = health.ai_configured ? 'AI 設定済み' : 'AI 未設定';

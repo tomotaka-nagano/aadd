@@ -37,6 +37,16 @@
         <section id="request-panel" aria-labelledby="request-heading">
           <div class="section-heading"><div><span class="eyebrow">Change request</span><h1 id="request-heading">変更要求</h1></div><button id="delete-project" class="icon-button danger" title="案件を削除" aria-label="案件を削除" hidden><i data-lucide="trash-2"></i></button></div>
           <form id="request-form">
+            <div id="spec-version-picker">
+              <div class="attachment-heading">
+                <label for="spec-version">対象の仕様書バージョン</label>
+                <button id="refresh-spec-versions" type="button" class="button secondary">版一覧を取得</button>
+              </div>
+              <select id="spec-version" aria-describedby="spec-version-status spec-version-help" required disabled></select>
+              <p id="spec-version-status" class="muted" role="status">保存済みの版一覧を読み込み中です。</p>
+              <p id="spec-version-help" class="muted">指定版がない仕様は、それ以前の最新登録版を使用します。</p>
+            </div>
+            <p id="saved-spec-version" class="muted" hidden></p>
             <label for="request-text">変更内容</label>
             <textarea id="request-text" name="request" rows="10" placeholder="変更したい振る舞いや仕様を入力" maxlength="120000"></textarea>
             <div class="attachment-heading"><label for="files">添付資料</label><label class="button secondary attachment-button" for="files" id="attach-label"><i data-lucide="paperclip"></i>資料を添付</label></div>

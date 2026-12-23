@@ -5,6 +5,7 @@ from pathlib import Path
 import sqlite3
 
 from aadd.models import Project, Run
+from aadd.spec_versions import VersionCatalog
 
 
 class Conflict(ValueError):
@@ -31,6 +32,8 @@ class Store:
         self.path = directory / 'aadd.sqlite3'
         with self.connection() as database:
             database.execute('CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, body TEXT NOT NULL)')
+            database.execute(
+                'CREATE TABLE IF NOT EXISTS spec_versions (cache_key TEXT PRIMARY KEY, body TEXT NOT NULL)')
 
     @contextmanager
     def connection(self):
@@ -45,6 +48,15 @@ class Store:
         with self.connection() as database:
             database.execute('INSERT INTO projects VALUES (?, ?)', (project.id, project.model_dump_json()))
         return project
+
+    def version_catalog(self, key: str) -> VersionCatalog | None:
+        with self.connection() as database:
+            row = database.execute('SELECT body FROM spec_versions WHERE cache_key=?', (key,)).fetchone()
+        return VersionCatalog.model_validate_json(row[0]) if row else None
+
+    def save_version_catalog(self, key: str, catalog: VersionCatalog) -> None:
+        with self.connection() as database:
+            database.execute('INSERT OR REPLACE INTO spec_versions VALUES (?, ?)', (key, catalog.model_dump_json()))
 
     def get(self, project_id: str) -> Project:
         with self.connection() as database:

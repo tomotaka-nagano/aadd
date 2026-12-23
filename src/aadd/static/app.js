@@ -3,6 +3,8 @@
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
 const changeQuestions = new WeakMap();
+const requirementChats = new Map();
+const wordingLabels = { summary: '概要', before: '変更前', after: '変更後' };
 const state = { project: null, files: [], dirty: false, pending: false, phase: 'request',
   selectedRun: null, selectedProposal: null, document: 'diff', epoch: 0, projects: [],
   specVersions: null, specVersionsLoading: true };
@@ -320,6 +322,77 @@ function renderReadiness(row) {
     ? `保留：${reasons.join(' / ')}` : '修正案を作成できます。';
 }
 
+function addChatTurn(log, { message, response }) {
+  log.append(node('li', '', `あなた：${message}`), node('li', '', `LLM：${response.reply}`));
+  log.scrollTop = log.scrollHeight;
+}
+
+function renderChatProposal(row, chat, status, update) {
+  const panel = row.querySelector('.chat-proposal');
+  panel.replaceChildren();
+  if (!chat.proposal) return;
+  const { wording, base } = chat.proposal;
+  const fields = Object.keys(wordingLabels).filter((field) => wording[field] !== base[field]);
+  if (!fields.length) return;
+  const apply = node('button', 'button secondary', '推敲案を反映');
+  apply.type = 'button';
+  apply.addEventListener('click', () => {
+    if (JSON.stringify(collectChange(row)) !== JSON.stringify(base)) {
+      status.textContent = '提案後に要件が変わりました。現在の内容で LLM に相談し直してください。';
+      return;
+    }
+    for (const field of fields) row.querySelector(`[data-field="${field}"]`).value = wording[field] ?? '';
+    chat.proposal = null;
+    renderChatProposal(row, chat, status, update);
+    status.textContent = '推敲案を要件欄に反映しました。変更を残すには保存してください。';
+    update();
+  });
+  panel.append(...fields.map((field) => node('p', '', `提案・${wordingLabels[field]}：${wording[field] || '（未記載）'}`)), apply);
+}
+
+function setupRequirementChat(row, change, update) {
+  const details = row.querySelector('.requirement-chat');
+  if (!state.project.changes.some((item) => item.id === change.id)) {
+    details.querySelector('.chat-composer').hidden = true;
+    details.querySelector('.chat-help').textContent = '追加した要件は、保存してから LLM と推敲できます。';
+    return;
+  }
+  const key = `${state.project.id}:${change.id}`;
+  const chat = requirementChats.get(key) || { turns: [], proposal: null, open: false };
+  requirementChats.set(key, chat);
+  details.open = chat.open;
+  details.addEventListener('toggle', () => { chat.open = details.open; });
+  const log = details.querySelector('.chat-log');
+  const input = details.querySelector('.chat-message');
+  const status = details.querySelector('.chat-status');
+  chat.turns.forEach((turn) => addChatTurn(log, turn));
+  renderChatProposal(row, chat, status, update);
+  details.querySelector('.chat-send').addEventListener('click', () => action(async () => {
+    const message = input.value.trim();
+    const draft = collectChange(row);
+    if (!message || !draft.summary) {
+      status.textContent = '要件の概要とメッセージを入力してください。';
+      return;
+    }
+    const project = state.project;
+    const url = `/api/projects/${project.id}/changes/${encodeURIComponent(change.id)}/chat`;
+    const body = { revision: project.revision, draft, message, history: chat.turns.slice(-8) };
+    status.textContent = 'LLM に問い合わせ中…';
+    try {
+      const response = await api(url, jsonOptions('POST', body));
+      const turn = { message, response };
+      chat.turns.push(turn);
+      chat.proposal = response.proposal ? { wording: response.proposal, base: draft } : null;
+      addChatTurn(log, turn);
+      renderChatProposal(row, chat, status, update);
+      input.value = '';
+      status.textContent = '';
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  }));
+}
+
 function appendChange(change, evidence = []) {
   const fragment = $('#change-template').content.cloneNode(true);
   const row = fragment.querySelector('.change-item');
@@ -339,6 +412,8 @@ function appendChange(change, evidence = []) {
   }
   row.querySelector('.remove-change').addEventListener('click', () => { row.remove(); renumber(); markDirty(); });
   row.addEventListener('input', update);
+  row.querySelector('.requirement-chat').addEventListener('input', (event) => event.stopPropagation());
+  setupRequirementChat(row, change, update);
   renderReadiness(row);
   $('#change-list').append(fragment);
   renumber();
@@ -429,22 +504,20 @@ function renderProgressLog(selector, run) {
   details.hidden = !busy && !entries.length && !run?.extraction_draft && run?.kind !== 'generate';
 }
 
-function collectChanges() {
-  return $$('.change-item').map((row) => {
-    const get = (field) => row.querySelector(`[data-field="${field}"]`).value.trim();
-    const editors = changeQuestions.get(row);
-    const answers = Object.fromEntries(editors.flatMap(({ read }, index) => {
-      const answer = read();
-      return answer ? [[index, answer]] : [];
-    }));
-    return { id: row.dataset.id, summary: get('summary'), before: get('before') || null, after: get('after') || null,
-      sources: get('sources').split('\n').filter(Boolean), unknowns: get('unknowns').split('\n').filter(Boolean),
-      questions: editors.map(({ question }) => question), answers };
-  });
+function collectChange(row) {
+  const get = (field) => row.querySelector(`[data-field="${field}"]`).value.trim();
+  const editors = changeQuestions.get(row);
+  const answers = Object.fromEntries(editors.flatMap(({ read }, index) => {
+    const answer = read();
+    return answer ? [[index, answer]] : [];
+  }));
+  return { id: row.dataset.id, summary: get('summary'), before: get('before') || null, after: get('after') || null,
+    sources: get('sources').split('\n').filter(Boolean), unknowns: get('unknowns').split('\n').filter(Boolean),
+    questions: editors.map(({ question }) => question), answers };
 }
 
 async function saveChanges() {
-  const changes = collectChanges();
+  const changes = $$('.change-item').map(collectChange);
   if (!changes.length) throw new Error('要件を1件以上入力してください。');
   if (!$('#changes-form').reportValidity()) throw new Error('要件の概要を入力してください。');
   const project = await api(`/api/projects/${state.project.id}/changes`, jsonOptions('PUT', { revision: state.project.revision, changes }));

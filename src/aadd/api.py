@@ -9,7 +9,7 @@ from starlette.datastructures import UploadFile
 
 from aadd.attachments import extract
 from aadd.external import ServiceError
-from aadd.models import ChangeUpdate, MaskPreview, Project, RunRequest
+from aadd.models import ChangeUpdate, MaskPreview, Project, RequirementChatReply, RequirementChatRequest, RunRequest
 from aadd.spec_versions import VersionCatalog, cache_key
 from aadd.storage import Conflict, editable, finish_write
 from aadd.workflow import update_changes
@@ -149,6 +149,30 @@ def delete_project(project_id: str, request: Request):
 def save_changes(project_id: str, update: ChangeUpdate, request: Request):
     store, _ = services(request)
     return store.update(project_id, lambda item: update_changes(item, update))
+
+
+@router.post('/projects/{project_id}/changes/{change_id}/chat')
+async def chat_about_requirement(project_id: str, change_id: str, body: RequirementChatRequest,
+                                 request: Request) -> RequirementChatReply:
+    store, workflow = services(request)
+    project = await asyncio.to_thread(store.get, project_id)
+    check_chat_target(project, change_id, body)
+    try:
+        reply = await workflow.ai.chat_about_requirement(body)
+    except ServiceError as error:
+        raise HTTPException(502, str(error)) from error
+    check_chat_target(await asyncio.to_thread(store.get, project_id), change_id, body)
+    return reply
+
+
+def check_chat_target(project: Project, change_id: str, body: RequirementChatRequest) -> None:
+    editable(project)
+    if project.revision != body.revision:
+        raise Conflict('古い版です。案件を再読込みしてください。')
+    if body.draft.id != change_id:
+        raise ValueError('要件 ID が一致しません。')
+    if not any(change.id == change_id for change in project.changes):
+        raise KeyError('要件が見つかりません。')
 
 
 @router.post('/projects/{project_id}/extractions', status_code=202)

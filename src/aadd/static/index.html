@@ -148,6 +148,17 @@
           <div class="question-list"></div>
         </section>
       </div>
+      <details class="requirement-chat">
+        <summary>LLM と要件を推敲</summary>
+        <p class="muted chat-help">質問や補足を送信できます。提案は確認して反映するまで要件を変更しません。</p>
+        <ol class="chat-log" aria-label="要件の会話履歴" aria-live="polite"></ol>
+        <div class="chat-proposal"></div>
+        <div class="chat-composer">
+          <label>LLM へのメッセージ<textarea class="chat-message" rows="2" maxlength="4000"></textarea></label>
+          <button type="button" class="button secondary chat-send">送信</button>
+        </div>
+        <p class="chat-status muted" role="status"></p>
+      </details>
     </article>
   </template>
 </body>

@@ -15,6 +15,7 @@ from aadd.document_edits import NumberedSpecification, apply_edits, line_offsets
 from aadd.external import ServiceError
 from aadd.models import Attachment, Change, Extraction, ExtractionPlan, Project, Snapshot
 from aadd.models import DocumentEdit, GeneratedEdits, SpecificationSearch
+from aadd.models import RequirementChatRequest
 from aadd.redactor import MaskResult, Redactor
 from aadd.usage import RunUsage, run_usage
 from test_redactor import read_markdown_upload
@@ -354,6 +355,23 @@ async def test_extract_masks_all_inputs_and_restores_json_values(monkeypatch, ro
     assert result.changes[0].questions[0].options == [secret, '別の通知先']
     assert requests[0][0] == '/mask'
     assert all(path == '/unmask' for path, _ in requests[1:])
+
+
+async def test_requirement_chat_masks_messages_and_restores_proposal(monkeypatch):
+    secret = '秘密社'
+    ai = AI(Settings())
+    use_sensitive_redactor(ai, secret)
+    method = AsyncMock(return_value=SimpleNamespace(content={
+        'reply': '[社1]に通知します。', 'proposal': {'summary': '通知', 'before': None, 'after': '[社1]に通知する'}}))
+    client = SimpleNamespace(context_window=128000, max_output_tokens=16000, chat=SimpleNamespace(create=method))
+    monkeypatch.setattr(ai, 'client', AsyncMock(return_value=client))
+    body = RequirementChatRequest(revision=0, draft=Change(summary='通知', after=secret), message=secret,
+                                  history=[{'message': secret, 'response': {'reply': secret}}])
+    reply = await ai.chat_about_requirement(body)
+    sent = json.loads(method.call_args.args[0])
+    assert sent['message'] == sent['draft']['after'] == '[社1]'
+    assert sent['history'][0]['message'] == sent['history'][0]['response']['reply'] == '[社1]'
+    assert reply.reply == '秘密社に通知します。' and reply.proposal.after == '秘密社に通知する'
 
 
 async def test_generate_masks_specification_and_restores_full_markdown(monkeypatch):

@@ -118,6 +118,31 @@ class RunRequest(BaseModel):
     revision: int = Field(ge=0)
 
 
+class RequirementWording(BaseModel):
+    summary: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+    before: str | None = Field(max_length=12000)
+    after: str | None = Field(max_length=12000)
+
+
+ChatMessage = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+
+
+class RequirementChatReply(BaseModel):
+    reply: ChatMessage
+    proposal: RequirementWording | None = None
+
+
+class RequirementChatTurn(BaseModel):
+    message: ChatMessage
+    response: RequirementChatReply
+
+
+class RequirementChatRequest(RunRequest):
+    draft: Change
+    message: ChatMessage
+    history: list[RequirementChatTurn] = Field(default_factory=list, max_length=8)
+
+
 class Attachment(BaseModel):
     id: str = Field(default_factory=identifier)
     filename: str

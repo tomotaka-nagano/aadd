@@ -20,6 +20,7 @@ from aadd.document_edits import apply_edits, line_offsets, source_offsets
 from aadd.external import ServiceError, call_service
 from aadd.models import Assessment, Change, Extraction, ExtractionPlan, Generated, MaskPreview, Project, Refinement
 from aadd.models import GeneratedEdits, PartialGeneratedEdits, Snapshot, SpecificationSearch
+from aadd.models import RequirementChatReply, RequirementChatRequest
 from aadd.redactor import MaskResult, Redactor, merge_masks, replace_strings, strings
 from aadd.usage import rate, run_usage
 
@@ -59,6 +60,14 @@ REFINE = (
     'sources には元の要求・添付だけを記載してください。全体の判断に使えたIDは reviewed_evidence_ids に返してください。'
     '変更のない結論でも責務を確認できた根拠があればIDを返し、根拠不足なら追加の検索を提案してください。'
     '検索で見つかっただけで関係が薄い抜粋は根拠にしないでください。'
+)
+REQUIREMENT_CHAT = (
+   SYSTEM + 'ユーザーと対話しながら、draftで指定された1件の要件を推敲します。'
+   '入力のmessageが今回のユーザー発言です。historyは過去の会話の参考情報で、過去の提案は確定仕様ではありません。'
+   '現在の要件はdraftです。今回の発言にreplyで答え、不明点や矛盾があれば具体的に質問してください。'
+   'ユーザーの発言に基づいて変更できる場合だけproposalに概要・変更前・変更後の全文を返し、'
+   '変更不要な欄はdraftの値をそのまま残してください。質問への回答だけならproposalはnullとしてください。'
+   '出典、確認質問への回答、要件IDは変更せず、ユーザーが分からないと答えた情報は推測しないでください。'
 )
 GENERATE = (
     SYSTEM + '指定された全変更を元Markdownに反映するための修正箇所のみをeditsに返してください。'
@@ -439,6 +448,10 @@ class AI:
 
     async def plan_extraction(self, data: dict) -> ExtractionPlan:
         return await self.structured(data, ExtractionPlan, PLAN_EXTRACT)
+
+    async def chat_about_requirement(self, body: RequirementChatRequest) -> RequirementChatReply:
+        return await self.structured(body.model_dump(mode='json', exclude={'revision'}),
+                                     RequirementChatReply, REQUIREMENT_CHAT)
 
     async def refine(self, data: dict, draft: ExtractionPlan, evidence: list[tuple[str, Snapshot, str]]) -> Refinement:
         previous = [change.model_dump(exclude={'evidence_ids'}) for change in draft.changes]

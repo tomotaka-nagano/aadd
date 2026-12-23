@@ -11,7 +11,7 @@ from aadd.ai import AI, EXTRACT
 from aadd.config import Settings
 from aadd.external import ServiceError
 from aadd.main import create_app
-from aadd.models import Change, Extraction, MaskPreview, Project, Run
+from aadd.models import Change, Extraction, MaskPreview, Project, RequirementChatReply, RequirementWording, Run
 from aadd.redactor import Redactor
 from test_workflow import FakeAI, FakeKB
 
@@ -29,6 +29,12 @@ class BrowserAI(FakeAI):
                 'attachments': [item.model_dump() for item in project.attachments]}
         message = json.dumps(data, ensure_ascii=False).replace('秘密社', '[社1]')
         return MaskPreview(message=message, system_prompt=EXTRACT, response_schema=Extraction.model_json_schema())
+
+    async def chat_about_requirement(self, body):
+        if not body.history:
+            return RequirementChatReply(reply='変更後の時間は何秒ですか？')
+        return RequirementChatReply(reply='回答を変更後の仕様に反映できます。', proposal=RequirementWording(
+            summary=body.draft.summary, before=body.draft.before, after=body.message))
 
 
 @pytest.fixture
@@ -162,6 +168,31 @@ def test_run_completion_and_download(client, capsys):
     assert client.get(url).json()['modified'] == '# 仕様\n2秒\n'
     assert client.get(url + '/download?format=diff').text == proposal['diff']
     assert client.get(url + '/download?format=bad').status_code == 422
+
+
+def test_requirement_chat_uses_draft_and_history_without_saving(client, monkeypatch):
+    ai = client.app.state.workflow.ai
+    reply = RequirementChatReply(reply='時間を変更できます。', proposal=RequirementWording(
+        summary='時間変更', before='1秒', after='4秒'))
+    chat = AsyncMock(return_value=reply)
+    monkeypatch.setattr(ai, 'chat_about_requirement', chat, raising=False)
+    saved = Change(id='timing', summary='時間変更', after='2秒')
+    project = client.app.state.store.create(Project(title='Test', request='変更', changes=[saved]))
+    url = f'/api/projects/{project.id}/changes/timing/chat'
+    body = {'revision': 0, 'draft': {**saved.model_dump(), 'before': '1秒'}, 'message': '4秒にしてください',
+            'history': [{'message': '時間を変更したい', 'response': {'reply': '何秒ですか？'}}]}
+    response = client.post(url, json=body)
+    assert response.status_code == 200 and response.json() == reply.model_dump()
+    request = chat.call_args.args[0]
+    assert request.draft.before == '1秒' and request.history[0].response.reply == '何秒ですか？'
+    assert client.app.state.store.get(project.id) == project
+    assert client.post(url, json={**body, 'revision': 1}).status_code == 409
+    assert client.post(url, json={**body, 'message': '  '}).status_code == 422
+    assert client.post(url.replace('timing', 'missing'), json={
+        **body, 'draft': {**body['draft'], 'id': 'missing'}}).status_code == 404
+    assert chat.await_count == 1
+    chat.side_effect = ServiceError('生成AIに接続できません。')
+    assert client.post(url, json=body).status_code == 502
 
 
 def test_clarification_answers_persist_and_only_ready_requirements_generate(client):

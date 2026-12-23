@@ -111,13 +111,14 @@ class RefiningKB(FakeKB):
 
 
 @pytest.mark.parametrize(('edit', 'evidence_score', 'target'), [
-    (False, 0.8, 'q6'), (False, 0.5, 'a'), (False, None, 'a'), (True, 0.8, 'a'),
+    (False, 0.8, 'q6'), (False, 0.5, 'a'), (False, None, 'a'), (True, 0.8, 'q6'), (True, 0.5, 'a'),
 ])
 async def test_refinement_evidence_is_evaluated_before_search(tmp_path, capsys, edit, evidence_score, target):
     class EvidenceAI(RefiningAI):
         async def assess(self, change, document):
             if document.document_id != 'q6':
                 return await super().assess(change, document)
+            assert change.after == ('4秒' if edit else '2秒')
             self.assessed.append((change.id, document.document_id))
             if evidence_score is None and len(self.assessed) == 1:
                 raise ServiceError('根拠仕様の判断に失敗')
@@ -147,6 +148,7 @@ async def test_refinement_evidence_is_evaluated_before_search(tmp_path, capsys, 
     _, completed = store.find_run(generation.id)
     assert completed.status == 'completed'
     assert completed.selections == {change.id: target}
+    assert completed.evidence_candidates == result.evidence_candidates
     assert list(completed.proposals) == [target]
     assessed = [document_id for _, document_id in ai.assessed]
     assert kb.downloaded.count('q6') == 2
@@ -159,12 +161,9 @@ async def test_refinement_evidence_is_evaluated_before_search(tmp_path, capsys, 
     else:
         assert set(assessed) == {'q6', 'a', 'b'}
         assert assessed.count('q6') == (2 if evidence_score is None else 1)
-        assert (assessed[0] == 'q6') is not edit
-        assert bool(completed.evidence_candidates) is not edit
+        assert assessed[0] == 'q6'
         assert kb.selections == [selection] * 7
         assert any('KB 検索に進みます' in item for item in completed.progress)
-        if edit:
-            assert any('抽出後に要件が編集されたため' in item for item in completed.progress)
         if evidence_score is None:
             assert any('根拠仕様の判断に失敗' in item and 'KB 検索' in item for item in completed.progress)
     logs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]

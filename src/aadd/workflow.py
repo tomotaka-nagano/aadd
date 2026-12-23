@@ -71,9 +71,8 @@ def matching_evidence(project: Project, changes: list[Change]) -> dict[str, list
     extraction = latest_extraction(project)
     if extraction is None:
         return {}
-    original = {change.id: change for change in extraction.changes}
     return {change.id: extraction.evidence_candidates[change.id] for change in changes
-            if change.id in extraction.evidence_candidates and original.get(change.id) == change}
+            if change.id in extraction.evidence_candidates}
 
 
 def choose(candidates, assessments, threshold: float) -> str | None:
@@ -365,10 +364,7 @@ class Workflow:
     async def select_from_evidence(self, project: Project, run: Run, change: Change) -> bool:
         candidates = run.evidence_candidates.get(change.id)
         if not candidates:
-            extraction = latest_extraction(project)
-            reason = ('抽出後に要件が編集された' if extraction and change.id in extraction.evidence_candidates
-                      else '引き継げる整理根拠がない')
-            await self.report(project, run, f'「{change.summary}」：{reason}ため、KB 検索に進みます。')
+            await self.report(project, run, f'「{change.summary}」：引き継げる整理根拠がないため、KB 検索に進みます。')
             return False
         await self.report(project, run, f'「{change.summary}」：要件整理の根拠仕様書を先に評価します。')
         try:

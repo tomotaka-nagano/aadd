@@ -6,6 +6,7 @@ import json
 import httpx
 import pytest
 from mcp.server.fastmcp import FastMCP
+from pydantic import ValidationError
 
 from aadd.config import Settings
 from aadd.external import ServiceError
@@ -48,14 +49,15 @@ def protocol_transport(data, *, structured=True, is_error=False):
 @pytest.mark.parametrize('url', ['http://127.0.0.1:8000', 'http://127.0.0.1:8000/',
                                  'http://127.0.0.1:8000/mcp', 'http://127.0.0.1:8000/proxy/mcp'])
 @pytest.mark.parametrize('structured', [True, False])
-async def test_search_uses_mcp_and_preserves_filters(url, structured):
+@pytest.mark.parametrize('candidate_limit', [3, 51, 200])
+async def test_search_uses_mcp_and_preserves_filters(url, structured, candidate_limit):
     item = CANDIDATE.model_dump()
     transport, requests = protocol_transport({'documents': [
         item, {**item, 'max_score': 0.9}, {**item, 'document_id': 'b', 'file_path': '仕様/old.xlsx'},
         {**item, 'document_id': 'c', 'file_path': '仕様/x.pdf'},
     ]}, structured=structured)
     settings = Settings(kb_url=url, kb_headers={'Authorization': 'Bearer test'}, scope_paths=['仕様/'],
-                        exclude_paths=['仕様/旧版/'], search_mode='semantic', candidate_limit=3)
+                        exclude_paths=['仕様/旧版/'], search_mode='semantic', candidate_limit=candidate_limit)
     result = await KnowledgeBase(settings, transport).search(Change(summary='変更', before='前', after='後'))
     assert result == [CANDIDATE.model_copy(update={'max_score': 0.9})]
     assert {request.url.path for request in requests} == {'/proxy/mcp' if '/proxy/' in url else '/mcp'}
@@ -65,11 +67,17 @@ async def test_search_uses_mcp_and_preserves_filters(url, structured):
     assert messages[1]['method'] == 'notifications/initialized'
     call = next(message for message in messages if message['method'] == 'tools/call')
     assert call['params'] == {'name': 'search_documents', 'arguments': {
-        'query': '変更\n前\n後', 'limit': 3, 'mode': 'semantic',
+        'query': '変更\n前\n後', 'limit': candidate_limit, 'mode': 'semantic',
         'scope_paths': ['仕様/'], 'exclude_paths': ['仕様/旧版/'],
     }}
     assert all(request.headers['mcp-session-id'] == 'test-session' for request in requests[1:])
     assert requests[-1].method == 'DELETE'
+
+
+@pytest.mark.parametrize('candidate_limit', [0, 201])
+def test_candidate_limit_rejects_out_of_range_values(candidate_limit):
+    with pytest.raises(ValidationError, match='candidate_limit'):
+        Settings(candidate_limit=candidate_limit)
 
 
 @pytest.mark.parametrize('encoding', ['text', 'base64'])

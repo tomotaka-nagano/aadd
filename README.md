@@ -37,7 +37,7 @@ AI のモデル名はアプリ設定と exmgai 設定で一致させてくださ
 | `redactor_detection` | 検出方法。`ner` / `llm` / `both`（既定 `both`） |
 | `redactor_mask_level` | 自動マスクの下限。`certain` / `strong` / `medium` / `weak` / `faint`（既定 `strong`） |
 | `scope_paths` / `exclude_paths` | 検索対象・除外パス。設定例では `仕様/` 配下を検索 |
-| `candidate_limit` | 変更ごとの KB 検索候補数（拡張子で絞る前）。既定5件 |
+| `candidate_limit` | 変更ごとの KB 検索候補数（拡張子で絞る前）。1〜200件、既定5件 |
 | `refinement_max_rounds` | 要求整理の最大ラウンド数。既定3回 |
 | `refinement_documents_per_round` | 要求整理の1ラウンドあたりの仕様書取得上限。既定2件 |
 | `refinement_max_documents` | 要求整理の1実行あたりの仕様書取得上限。既定6件 |

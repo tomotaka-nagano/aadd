@@ -23,7 +23,7 @@ class Settings(BaseModel):
     scope_paths: list[str] = Field(default_factory=list)
     exclude_paths: list[str] = Field(default_factory=list)
     search_mode: Literal['hybrid', 'semantic', 'keyword'] = 'hybrid'
-    candidate_limit: int = Field(default=5, ge=1, le=50)
+    candidate_limit: int = Field(default=5, ge=1, le=200)
     refinement_max_rounds: int = Field(default=3, ge=1, strict=True)
     refinement_documents_per_round: int = Field(default=2, ge=1, strict=True)
     refinement_max_documents: int = Field(default=6, ge=1, strict=True)

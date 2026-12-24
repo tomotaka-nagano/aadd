@@ -167,6 +167,64 @@ http://127.0.0.1:8001 を開きます。ポートが使用中なら `--port` を
 単一プロセス専用です。`--workers` による複数プロセス起動は行わないでください。
 認証機能は含まれないため、ローカル利用を前提にループバックアドレスへバインドしてください。
 
+### Linux サーバーで Docker Compose を使う
+
+Docker Engine（28 以降を推奨）、Docker Compose v2、BuildKit を使います。
+以下は Docker デーモンが動作する Linux サーバー上で実行してください。
+
+```bash
+cp config.toml.example config.toml
+cp env.toml.example env.toml
+cp target_roles.md.example target_roles.md
+cp .env.example .env
+```
+
+- `config.toml` の `ai_config`、`target_roles_file`、`data_dir` はサンプルの値のまま使用します。
+  `kb_url` と `redactor_url` はコンテナから到達できる URL に変更してください。`127.0.0.1` はコンテナ自身を指します。
+  連携先が Docker ホスト上にある場合は、例として `http://host.docker.internal:8000/mcp` と
+  `http://host.docker.internal:8509` を指定できます。連携先は Docker ブリッジから到達可能なアドレスで待ち受け、
+  ファイアウォールで必要な接続だけを許可してください。
+- `env.toml` の `[auth]` を次のように変更し、各モデルの `endpoint` と `deployment` を実環境の値に置き換えます。
+  両方の `api_key` 行は削除します。判断モデルの `provider = "foundry"` は維持します。
+
+  ```toml
+  [auth]
+  type = "entra_id"
+  credential = "azure_cli"
+  ```
+
+- Azure CLI は Linux ホスト側で非 root ユーザーとして `az login` 済みとし、ログインしたアカウントに
+  生成モデルと Microsoft-Decision-1 の両方を呼び出す権限を付与してください。
+  Compose は既定でホストの `~/.azure` をマウントします。別のディレクトリでログインした場合は
+  `.env` の `AADD_AZURE_CONFIG_DIR` に Docker ホスト上の絶対パスを設定します。
+  `.env` の `AADD_UID` / `AADD_GID` は、認証ディレクトリを所有するユーザーの `id -u` / `id -g` に
+  合わせてください。コンテナは同じ UID/GID の非 root ユーザーで動作します。
+  Azure CLI がトークンを更新するため、このマウントは書き込み可能です。認証キャッシュはイメージに含めません。
+  Windows ネイティブ版 Azure CLI の認証キャッシュは Linux コンテナにコピーせず、
+  デプロイ先の Linux でログインしてください。認証が失効した場合もホスト側で再ログインします。
+
+初回のビルドや依存関係の再取得には、非公開の exmgai を読み取れる GitHub トークンが必要です。
+例えば Linux ホストで GitHub CLI にログイン済みなら、次のように実行できます。
+トークンは `.env` に書かず、BuildKit のシークレット経由でビルド中だけ渡します。
+
+```bash
+GITHUB_TOKEN="$(gh auth token)" docker compose build
+docker compose up -d --no-build --wait
+curl -fsS http://127.0.0.1:8014/ -o /dev/null
+docker compose exec app az account get-access-token --resource https://cognitiveservices.azure.com/ --output none
+```
+
+最後のコマンドは Azure CLI がトークンを取得できることだけを確認します。各モデルへのアクセスは、実際の処理で確認してください。
+アプリに認証機能はないため、既定のループバック公開を維持し、別の PC からは SSH ポート転送
+（例: `ssh -N -L 8014:127.0.0.1:8014 user@server`）でアクセスしてください。
+Docker Engine 28 未満では同一 L2 セグメントからループバック公開ポートに到達できる場合があるため、
+ファイアウォールでも外部からのアクセスを遮断してください。
+ホスト側のポートを変更する場合は `.env` の `AADD_PORT` と確認・転送先のポートを合わせます。
+
+SQLite と添付原本は名前付きボリューム `app_data` に保存され、`docker compose down` 後も残ります。
+`docker compose down -v` は保存データも削除します。既存のローカル `data/` は自動では移行されません。
+設定ファイルを編集した場合は `docker compose up -d --no-build --force-recreate --wait` で反映します。
+
 ## 操作
 
 1. 変更要求を入力し、必要な資料を添付します。必要に応じて「マスクのみ実行・確認」で内容を確認してから、

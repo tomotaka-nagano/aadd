@@ -9,6 +9,7 @@ redactor_url = "http://127.0.0.1:8509"
 redactor_headers = {}
 redactor_detection = "both"
 redactor_mask_level = "strong"
+# 社内 LAN に公開する場合は、ブラウザーで使うサーバー名または IP を追加（ポートなし）。
 allowed_hosts = ["127.0.0.1", "localhost"]
 # 版一覧の取得対象。ディレクトリは末尾に / を付ける。
 scope_paths = ["仕様/"]

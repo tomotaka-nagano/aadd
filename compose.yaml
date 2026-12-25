@@ -9,7 +9,7 @@ services:
         - github_token
     restart: unless-stopped
     ports:
-      - "127.0.0.1:${AADD_PORT:-8014}:8001"
+      - "${AADD_BIND_HOST:-127.0.0.1}:${AADD_PORT:-8014}:8001"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

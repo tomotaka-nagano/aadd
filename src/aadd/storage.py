@@ -32,8 +32,18 @@ class Store:
         self.path = directory / 'aadd.sqlite3'
         with self.connection() as database:
             database.execute('CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, body TEXT NOT NULL)')
+            self._migrate_projects(database)
             database.execute(
                 'CREATE TABLE IF NOT EXISTS spec_versions (cache_key TEXT PRIMARY KEY, body TEXT NOT NULL)')
+
+    @staticmethod
+    def _migrate_projects(database: sqlite3.Connection) -> None:
+        database.execute('BEGIN IMMEDIATE')
+        columns = {row[1] for row in database.execute('PRAGMA table_info(projects)')}
+        if 'owner_digest' not in columns:
+            database.execute('ALTER TABLE projects ADD COLUMN owner_digest TEXT')
+        if 'is_public' not in columns:
+            database.execute('ALTER TABLE projects ADD COLUMN is_public INTEGER NOT NULL DEFAULT 0')
 
     @contextmanager
     def connection(self):
@@ -44,10 +54,35 @@ class Store:
         finally:
             database.close()
 
-    def create(self, project: Project) -> Project:
+    def create(self, project: Project, owner_digest: str | None = None) -> Project:
         with self.connection() as database:
-            database.execute('INSERT INTO projects VALUES (?, ?)', (project.id, project.model_dump_json()))
+            database.execute('INSERT INTO projects (id, body, owner_digest) VALUES (?, ?, ?)',
+                             (project.id, project.model_dump_json(), owner_digest))
         return project
+
+    def visible_projects(self, owner_digest: str) -> list[tuple[Project, bool, bool]]:
+        with self.connection() as database:
+            rows = database.execute(
+                'SELECT body, owner_digest, is_public FROM projects '
+                'WHERE owner_digest=? OR owner_digest IS NULL OR is_public=1 ORDER BY rowid DESC',
+                (owner_digest,)).fetchall()
+        return [(Project.model_validate_json(body), owner == owner_digest, owner is None or bool(public))
+                for body, owner, public in rows]
+
+    def project_access(self, project_id: str) -> tuple[str | None, bool]:
+        with self.connection() as database:
+            row = database.execute('SELECT owner_digest, is_public FROM projects WHERE id=?',
+                                   (project_id,)).fetchone()
+        if row is None:
+            raise KeyError('案件が見つかりません。')
+        owner, public = row
+        return owner, owner is None or bool(public)
+
+    def set_visibility(self, project_id: str, is_public: bool) -> None:
+        with self.connection() as database:
+            result = database.execute('UPDATE projects SET is_public=? WHERE id=?', (is_public, project_id))
+        if not result.rowcount:
+            raise KeyError('案件が見つかりません。')
 
     def version_catalog(self, key: str) -> VersionCatalog | None:
         with self.connection() as database:

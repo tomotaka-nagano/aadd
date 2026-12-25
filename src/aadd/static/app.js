@@ -44,12 +44,37 @@ function errorText(data) {
   return data.detail || '処理に失敗しました。接続を確認してください。';
 }
 
-async function api(url, options = {}) {
-  const response = await fetch(url, options);
-  if (response.status === 204) return null;
+const browserIdKey = 'aadd.browser-id';
+let browserId;
+
+async function initializeBrowser() {
+  try {
+    const saved = localStorage.getItem(browserIdKey);
+    if (saved) return saved;
+    const issued = await api('/api/browser-id', { method: 'POST' });
+    const id = localStorage.getItem(browserIdKey) || issued.id;
+    localStorage.setItem(browserIdKey, id);
+    return id;
+  } catch (error) {
+    throw new Error(`ブラウザー ID を初期化できません: ${error.message}`);
+  }
+}
+
+async function apiResponse(url, options = {}) {
+  const headers = new Headers(options.headers);
+  if (/^\/api\/(projects|runs)(\/|$)/.test(url)) {
+    if (!browserId) throw new Error('ブラウザー ID を取得できません。保存設定を確認して再読み込みしてください。');
+    headers.set('X-AADD-Browser-ID', browserId);
+  }
+  const response = await fetch(url, { ...options, headers });
+  if (response.ok) return response;
   const data = await response.json().catch(() => ({ detail: `HTTP ${response.status}` }));
-  if (!response.ok) throw new Error(errorText(data));
-  return data;
+  throw Object.assign(new Error(errorText(data)), { status: response.status });
+}
+
+async function api(url, options = {}) {
+  const response = await apiResponse(url, options);
+  return response.status === 204 ? null : response.json();
 }
 
 function jsonOptions(method, body) {
@@ -72,18 +97,21 @@ async function action(operation) {
 
 function controls() {
   const busy = state.pending || running();
-  $('#extract-button').disabled = busy || (!state.project && !state.specVersions?.versions.length);
+  const shared = state.project?.is_owner === false;
+  $('#extract-button').disabled = busy || shared || !browserId || (!state.project && !state.specVersions?.versions.length);
   $('#spec-version').disabled = busy || Boolean(state.project) || !state.specVersions?.versions.length;
   $('#refresh-spec-versions').disabled = busy || state.specVersionsLoading;
-  $('#mask-button').disabled = busy;
+  $('#mask-button').disabled = busy || shared;
   $$('#file-list button').forEach((button) => { button.disabled = state.pending; });
-  $('#change-fields').disabled = busy;
-  for (const selector of ['#save-changes', '#generate-button', '#add-change', '#delete-project']) {
-    $(selector).disabled = busy;
+  $('#change-fields').disabled = busy || shared;
+  for (const selector of ['#extract-button', '#mask-button', '#mask-help', '#save-changes', '#generate-button', '#add-change']) {
+    $(selector).hidden = shared;
   }
+  for (const selector of ['#save-changes', '#add-change', '#delete-project']) $(selector).disabled = busy || shared;
+  $('#toggle-visibility').disabled = state.pending;
   const rows = $$('.change-item');
   const ready = rows.filter((row) => row.dataset.ready === 'true').length;
-  $('#generate-button').disabled = busy || !ready;
+  $('#generate-button').disabled = busy || shared || !ready;
   $('#generation-readiness').textContent = rows.length ? `修正案の対象 ${ready} 件 / 保留 ${rows.length - ready} 件` : '';
   $('#request-text').readOnly = Boolean(state.project) || state.pending;
   $('#files').disabled = Boolean(state.project) || state.pending;
@@ -139,15 +167,20 @@ async function refreshSpecVersions() {
 
 async function loadHistory() {
   state.projects = await api('/api/projects');
-  const list = $('#history');
+  renderHistory($('#your-projects'), state.projects.filter((project) => project.is_owner));
+  renderHistory($('#shared-projects'), state.projects.filter((project) => !project.is_owner));
+}
+
+function renderHistory(list, projects) {
   list.replaceChildren();
-  if (!state.projects.length) list.append(node('p', 'history-empty', '案件はまだありません。'));
-  for (const project of state.projects) {
+  if (!projects.length) list.append(node('p', 'history-empty', '案件はまだありません。'));
+  for (const project of projects) {
     const button = node('button', `history-item${state.project?.id === project.id ? ' active' : ''}`);
     button.type = 'button';
     button.append(node('span', 'history-title', project.title));
     const meta = node('span', 'history-meta');
-    meta.append(node('span', '', dateLabel(project.created_at)), node('span', '', statusNames[project.status]));
+    meta.append(node('span', '', dateLabel(project.created_at)), node('span', '', statusNames[project.status]),
+      node('span', '', project.is_public ? 'Public' : 'Private'));
     button.append(meta);
     button.addEventListener('click', () => action(() => openProject(project.id)));
     list.append(button);
@@ -182,6 +215,7 @@ function resetProject() {
   $('#request-form').reset();
   clearMaskPreview();
   $('#delete-project').hidden = true;
+  renderVisibility();
   $('#request-heading').textContent = '変更要求';
   $('#request-meta').textContent = '';
   $('#extract-button span').textContent = '要件を抽出';
@@ -198,7 +232,8 @@ function renderProject() {
   const project = state.project;
   $('#request-text').value = project.request;
   $('#request-meta').textContent = `作成 ${dateLabel(project.created_at)}`;
-  $('#delete-project').hidden = false;
+  $('#delete-project').hidden = !project.is_owner;
+  renderVisibility();
   $('#extract-button span').textContent = '要件を再抽出';
   $('#revision').textContent = `版 ${project.revision} / ${project.changes.length} 件`;
   renderSpecVersions();
@@ -207,6 +242,26 @@ function renderProject() {
   renderResults();
   controls();
   refreshIcons();
+}
+
+function renderVisibility() {
+  const project = state.project;
+  $('#project-visibility').hidden = !project;
+  $('#visibility-label').textContent = !project ? '' : !project.is_owner ? 'Public（閲覧専用）' :
+    project.is_public ? 'Public（公開）' : 'Private（非公開）';
+  const button = $('#toggle-visibility');
+  button.hidden = !project?.is_owner;
+  button.textContent = project?.is_public ? '非公開にする' : '公開する';
+}
+
+async function toggleVisibility() {
+  const project = state.project;
+  const isPublic = !project.is_public;
+  if (isPublic && !confirm('変更要求・添付資料から抽出した内容・生成結果を、他の利用者に公開しますか？')) return;
+  const result = await api(`/api/projects/${project.id}/visibility`, jsonOptions('PUT', { is_public: isPublic }));
+  if (state.project?.id === project.id) state.project.is_public = result.is_public;
+  renderVisibility();
+  await loadHistory();
 }
 
 function renderFiles() {
@@ -426,7 +481,8 @@ function appendChange(change, evidence = []) {
   row.querySelector('.remove-change').addEventListener('click', () => { row.remove(); renumber(); markDirty(); });
   row.addEventListener('input', update);
   row.querySelector('.requirement-chat').addEventListener('input', (event) => event.stopPropagation());
-  setupRequirementChat(row, change, update);
+  if (state.project?.is_owner) setupRequirementChat(row, change, update);
+  else row.querySelector('.requirement-chat').hidden = true;
   renderReadiness(row);
   $('#change-list').append(fragment);
   renumber();
@@ -465,7 +521,7 @@ function renderExtractionStatus() {
       ? 'このコントローラーの役割に該当する要件は見つかりませんでした。'
       : '要件はまだありません。';
   }
-  if (last?.kind === 'extract' && ['failed', 'interrupted'].includes(last.status)) {
+  if (state.project.is_owner && last?.kind === 'extract' && ['failed', 'interrupted'].includes(last.status)) {
     status.hidden = false;
     status.replaceChildren(...last.issues.map((message) => node('p', '', message)));
     const retry = node('button', 'button secondary', '再実行');
@@ -582,7 +638,7 @@ async function watch(runId, projectId, epoch) {
   } catch (error) {
     if (state.epoch === epoch) {
       notice(`進捗を取得できません: ${error.message}`);
-      setTimeout(() => watch(runId, projectId, epoch), 4000);
+      if (error.status !== 404) setTimeout(() => watch(runId, projectId, epoch), 4000);
     }
   }
 }
@@ -649,7 +705,8 @@ function renderIssues(run) {
       ...run.held_requirements.map((message) => node('p', '', message)));
   }
   issues.append(...run.issues.map((message) => node('p', '', message)));
-  if (['review', 'failed', 'interrupted'].includes(run.status) && run.revision === state.project.revision) {
+  if (state.project.is_owner && ['review', 'failed', 'interrupted'].includes(run.status) &&
+      run.revision === state.project.revision) {
     const retry = node('button', 'button secondary');
     retry.append(icon('rotate-cw'), node('span', '', '未完了の処理を再実行'));
     retry.disabled = running();
@@ -665,7 +722,6 @@ function renderDocument() {
   if (!proposal) return;
   state.selectedProposal = proposal.id;
   $('#proposal-summary').textContent = proposal.summary;
-  for (const kind of ['markdown', 'diff']) $(`#download-${kind}`).href = `/api/projects/${state.project.id}/proposals/${proposal.id}/download?format=${kind}`;
   const content = $('#document-content');
   content.replaceChildren();
   const lines = proposal[state.document].split('\n');
@@ -682,6 +738,18 @@ function renderDocument() {
     button.tabIndex = active ? 0 : -1;
   });
   content.setAttribute('aria-labelledby', `tab-${state.document}`);
+}
+
+async function downloadProposal(kind) {
+  const { id } = state.project;
+  const proposal = state.selectedProposal;
+  const response = await apiResponse(`/api/projects/${id}/proposals/${proposal}/download?format=${kind}`);
+  const url = URL.createObjectURL(await response.blob());
+  const link = node('a');
+  link.href = url;
+  link.download = `proposal-${proposal}.${kind === 'markdown' ? 'md' : 'diff'}`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function renderCandidates(run) {
@@ -807,7 +875,8 @@ $('#changes-form').addEventListener('submit', (event) => {
 });
 $('#save-changes').addEventListener('click', () => action(saveChanges));
 $('#add-change').addEventListener('click', () => {
-  appendChange({ id: crypto.randomUUID(), summary: '' });
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  appendChange({ id, summary: '' });
   markDirty();
   refreshIcons();
   $$('.change-item').at(-1).querySelector('input').focus();
@@ -824,6 +893,10 @@ $('#request-text').addEventListener('input', () => {
   if (!state.project) state.dirty = true;
 });
 $('#new-project').addEventListener('click', resetProject);
+$('#toggle-visibility').addEventListener('click', () => action(toggleVisibility));
+for (const kind of ['markdown', 'diff']) {
+  $(`#download-${kind}`).addEventListener('click', () => action(() => downloadProposal(kind)));
+}
 $('#delete-project').addEventListener('click', () => action(async () => {
   if (!confirm('この案件と保存済みの資料・修正案を削除しますか？')) return;
   await api(`/api/projects/${state.project.id}`, { method: 'DELETE' });
@@ -871,6 +944,8 @@ async function initialize() {
     const health = await api('/api/health');
     $('#connection').textContent = health.ai_configured ? 'AI 設定済み' : 'AI 未設定';
     $('#connection').classList.add(health.ai_configured ? 'ready' : 'unconfigured');
+    browserId = await initializeBrowser();
+    controls();
     await loadHistory();
   } catch (error) { notice(error.message); }
 }

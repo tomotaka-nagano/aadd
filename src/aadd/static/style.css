@@ -44,6 +44,8 @@ svg { width: 18px; height: 18px; flex: 0 0 18px; stroke-width: 1.8; }
 .sidebar-heading { height: 72px; display: flex; align-items: center; justify-content: space-between; padding: 0 18px 0 24px; }
 .sidebar h2 { font-size: 13px; font-weight: 700; margin: 0; color: var(--mint-ink); }
 .history { flex: 1; padding: 0 10px 24px; }
+.history h3 { margin: 10px 12px; color: var(--mint-ink); font-size: 12px; }
+#project-visibility { margin: 0 0 12px; }
 .history-empty { padding: 24px 14px; color: var(--muted); font-size: 12px; line-height: 1.9; }
 .history-item { width: 100%; display: block; text-align: left; border: 1px solid transparent; background: transparent; padding: 14px 12px; margin-bottom: 8px; border-radius: 8px; }
 .history-item:hover { background: #e7f1eb; }

@@ -21,8 +21,11 @@
   <div class="app-layout">
     <aside id="sidebar" class="sidebar" aria-label="案件一覧">
       <div class="sidebar-heading"><h2>案件</h2><button id="new-project" class="icon-button" title="新規案件" aria-label="新規案件"><i data-lucide="plus"></i></button></div>
-      <div id="history" class="history"></div>
-      <div class="sidebar-footer"><span class="local-dot"></span>ローカル保存</div>
+      <div class="history">
+        <section aria-labelledby="your-project-heading"><h3 id="your-project-heading">Your Project</h3><div id="your-projects"></div></section>
+        <section aria-labelledby="shared-project-heading"><h3 id="shared-project-heading">Shared Project</h3><div id="shared-projects"></div></section>
+      </div>
+      <div class="sidebar-footer"><span class="local-dot"></span>サーバーに保存</div>
     </aside>
     <main>
       <nav class="steps" aria-label="検討工程">
@@ -33,6 +36,10 @@
         <button data-phase="results"><span class="step-number">3</span>修正案</button>
       </nav>
       <div id="notice" role="alert" class="notice" hidden></div>
+      <div id="project-visibility" class="attachment-heading" hidden>
+        <span id="visibility-label" class="metadata"></span>
+        <button id="toggle-visibility" type="button" class="button secondary" hidden></button>
+      </div>
       <div class="workspace">
         <section id="request-panel" aria-labelledby="request-heading">
           <div class="section-heading"><div><span class="eyebrow">Change request</span><h1 id="request-heading">変更要求</h1></div><button id="delete-project" class="icon-button danger" title="案件を削除" aria-label="案件を削除" hidden><i data-lucide="trash-2"></i></button></div>
@@ -60,7 +67,7 @@
                 <button id="extract-button" type="submit" class="button primary"><i data-lucide="list-filter"></i><span>要件を抽出</span></button>
               </div>
             </div>
-            <p class="muted">マスクのみ実行すると、要件抽出用 LLM に送信せずに入力を確認できます。マスクサーバーの設定によっては検出用 LLM を利用します。</p>
+            <p id="mask-help" class="muted">マスクのみ実行すると、要件抽出用 LLM に送信せずに入力を確認できます。マスクサーバーの設定によっては検出用 LLM を利用します。</p>
           </form>
           <p id="mask-status" class="muted" role="status"></p>
           <section id="mask-preview" class="mask-preview" aria-labelledby="mask-preview-heading" hidden>
@@ -123,7 +130,7 @@
                 <button id="tab-modified" data-document="modified" role="tab" aria-controls="document-content" aria-selected="false" tabindex="-1"><i data-lucide="file-pen-line"></i>修正文</button>
                 <button id="tab-diff" data-document="diff" role="tab" aria-controls="document-content" aria-selected="true"><i data-lucide="git-compare-arrows"></i>差分</button>
               </div>
-              <div class="download-actions"><a id="download-markdown" class="icon-button" title="修正文をダウンロード" aria-label="修正文をダウンロード"><i data-lucide="file-down"></i></a><a id="download-diff" class="icon-button" title="差分をダウンロード" aria-label="差分をダウンロード"><i data-lucide="download"></i></a></div>
+              <div class="download-actions"><button type="button" id="download-markdown" class="icon-button" title="修正文をダウンロード" aria-label="修正文をダウンロード"><i data-lucide="file-down"></i></button><button type="button" id="download-diff" class="icon-button" title="差分をダウンロード" aria-label="差分をダウンロード"><i data-lucide="download"></i></button></div>
             </div>
             <pre id="document-content" role="tabpanel" tabindex="0" aria-labelledby="tab-diff"></pre>
           </div>

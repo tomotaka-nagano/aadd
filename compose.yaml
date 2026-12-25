@@ -1,0 +1,52 @@
+services:
+  app:
+    build:
+      context: .
+      args:
+        AADD_UID: "${AADD_UID:-1000}"
+        AADD_GID: "${AADD_GID:-1000}"
+      secrets:
+        - github_token
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${AADD_PORT:-8014}:8001"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - type: bind
+        source: ./config.toml
+        target: /app/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./env.toml
+        target: /app/env.toml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./target_roles.md
+        target: /app/target_roles.md
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${AADD_AZURE_CONFIG_DIR:-${HOME}/.azure}"
+        target: /home/aadd/.azure
+        bind:
+          create_host_path: false
+      - app_data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8001/api/health', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+secrets:
+  github_token:
+    environment: GITHUB_TOKEN
+
+volumes:
+  app_data:

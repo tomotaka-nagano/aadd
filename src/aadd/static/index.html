@@ -28,7 +28,7 @@
       <nav class="steps" aria-label="検討工程">
         <button data-phase="request" aria-current="step"><span class="step-number">1</span>変更要求</button>
         <span class="step-line"></span>
-        <button data-phase="changes"><span class="step-number">2</span>変更内容</button>
+        <button data-phase="changes"><span class="step-number">2</span>要件抽出</button>
         <span class="step-line"></span>
         <button data-phase="results"><span class="step-number">3</span>修正案</button>
       </nav>
@@ -37,7 +37,17 @@
         <section id="request-panel" aria-labelledby="request-heading">
           <div class="section-heading"><div><span class="eyebrow">Change request</span><h1 id="request-heading">変更要求</h1></div><button id="delete-project" class="icon-button danger" title="案件を削除" aria-label="案件を削除" hidden><i data-lucide="trash-2"></i></button></div>
           <form id="request-form">
-            <label for="request-text">変更内容</label>
+            <div id="spec-version-picker">
+              <div class="attachment-heading">
+                <label for="spec-version">対象の仕様書バージョン</label>
+                <button id="refresh-spec-versions" type="button" class="button secondary">版一覧を取得</button>
+              </div>
+              <select id="spec-version" aria-describedby="spec-version-status spec-version-help" required disabled></select>
+              <p id="spec-version-status" class="muted" role="status">保存済みの版一覧を読み込み中です。</p>
+              <p id="spec-version-help" class="muted">指定版がない仕様は、それ以前の最新登録版を使用します。</p>
+            </div>
+            <p id="saved-spec-version" class="muted" hidden></p>
+            <label for="request-text">変更要求の本文</label>
             <textarea id="request-text" name="request" rows="10" placeholder="変更したい振る舞いや仕様を入力" maxlength="120000"></textarea>
             <div class="attachment-heading"><label for="files">添付資料</label><label class="button secondary attachment-button" for="files" id="attach-label"><i data-lucide="paperclip"></i>資料を添付</label></div>
             <input id="files" type="file" multiple accept=".docx,.xlsx,.pptx,.pdf,.txt,.md" class="file-input">
@@ -47,15 +57,15 @@
               <span id="request-meta" class="muted"></span>
               <div class="request-actions">
                 <button id="mask-button" type="button" class="button secondary"><i data-lucide="shield-check"></i><span>マスクのみ実行・確認</span></button>
-                <button id="extract-button" type="submit" class="button primary"><i data-lucide="list-filter"></i><span>変更内容を抽出</span></button>
+                <button id="extract-button" type="submit" class="button primary"><i data-lucide="list-filter"></i><span>要件を抽出</span></button>
               </div>
             </div>
-            <p class="muted">マスクのみ実行すると、変更内容の抽出用 LLM に送信せずに入力を確認できます。マスクサーバーの設定によっては検出用 LLM を利用します。</p>
+            <p class="muted">マスクのみ実行すると、要件抽出用 LLM に送信せずに入力を確認できます。マスクサーバーの設定によっては検出用 LLM を利用します。</p>
           </form>
           <p id="mask-status" class="muted" role="status"></p>
           <section id="mask-preview" class="mask-preview" aria-labelledby="mask-preview-heading" hidden>
             <div class="section-heading"><h2 id="mask-preview-heading" tabindex="-1">マスク後の送信内容</h2><button id="close-mask-preview" type="button" class="icon-button" title="プレビューを閉じる" aria-label="プレビューを閉じる"><i data-lucide="x"></i></button></div>
-            <p class="muted">初回の入力のみを表示します。仕様書の検索や変更内容の抽出は行いません。抽出時は改めてマスクし、後から取得した仕様書を使う場合は、その抜粋もマスクして送信します。</p>
+            <p class="muted">初回の入力のみを表示します。仕様書の検索や要件抽出は行いません。抽出時は改めてマスクし、後から取得した仕様書を使う場合は、その抜粋もマスクして送信します。</p>
             <h3 id="mask-request-heading">変更要求</h3>
             <pre id="mask-request" class="masked-text" tabindex="0" aria-labelledby="mask-request-heading"></pre>
             <div id="mask-attachments"></div>
@@ -66,17 +76,42 @@
           </section>
         </section>
         <section id="changes-panel" aria-labelledby="changes-heading" hidden>
-          <div class="section-heading"><div><span class="eyebrow">Change items</span><h1 id="changes-heading">変更内容</h1></div><span id="revision" class="metadata"></span></div>
+          <div class="section-heading">
+            <div>
+              <span class="eyebrow">Requirements extraction</span>
+              <div class="title-line"><h1 id="changes-heading">要件抽出</h1><div id="extraction-run-status" class="run-status" role="status" hidden></div></div>
+            </div>
+            <span id="revision" class="metadata"></span>
+          </div>
+          <p class="muted">要件と質問を確認し、回答は変更後への反映内容を確認してください。「分からない」も保存でき、保留中の要件を除いて修正案を作成できます。</p>
+          <details id="extraction-progress" class="progress-log" hidden>
+            <summary>要件抽出の途中経過</summary>
+            <p class="progress-waiting muted">途中経過を待っています。</p>
+            <div id="extraction-draft" class="progress-draft" hidden></div>
+            <ul aria-live="polite" aria-relevant="additions"></ul>
+          </details>
           <div id="extraction-status" class="empty-state" role="status" hidden></div>
           <form id="changes-form">
             <fieldset id="change-fields"><div id="change-list"></div></fieldset>
-            <div class="change-actions"><button id="add-change" type="button" class="button secondary"><i data-lucide="plus"></i>変更を追加</button><span id="dirty-state" class="muted" aria-live="polite"></span></div>
-            <div class="form-footer"><button id="save-changes" type="button" class="button secondary"><i data-lucide="save"></i>保存</button><button id="generate-button" type="submit" class="button primary"><i data-lucide="play"></i>確定して修正案を作成</button></div>
+            <div class="change-actions"><button id="add-change" type="button" class="button secondary"><i data-lucide="plus"></i>要件を追加</button><span id="dirty-state" class="muted" aria-live="polite"></span></div>
+            <p id="generation-readiness" class="muted" role="status"></p>
+            <div class="form-footer"><button id="save-changes" type="button" class="button secondary"><i data-lucide="save"></i>保存</button><button id="generate-button" type="submit" class="button primary"><i data-lucide="play"></i>要件を確定して修正案を作成</button></div>
           </form>
         </section>
         <section id="results-panel" aria-labelledby="results-heading" hidden>
-          <div class="section-heading"><div><span class="eyebrow">Proposals</span><h1 id="results-heading">修正案</h1></div><select id="run-select" aria-label="実行履歴"></select></div>
-          <div id="progress" class="progress" aria-live="polite" hidden></div>
+          <div class="section-heading">
+            <div>
+              <span class="eyebrow">Proposals</span>
+              <div class="title-line"><h1 id="results-heading">修正案</h1><div id="generation-run-status" class="run-status" role="status" hidden></div></div>
+            </div>
+            <select id="run-select" aria-label="実行履歴"></select>
+          </div>
+          <details id="generation-progress" class="progress-log" hidden>
+            <summary>修正案作成の途中経過</summary>
+            <p id="generation-counts" class="muted"></p>
+            <p class="progress-waiting muted">途中経過を待っています。</p>
+            <ul aria-live="polite" aria-relevant="additions"></ul>
+          </details>
           <div id="run-issues" class="run-issues"></div>
           <div id="result-empty" class="empty-state">修正案はまだありません。</div>
           <div id="proposal-area" hidden>
@@ -99,9 +134,31 @@
   </div>
   <template id="change-template">
     <article class="change-item">
-      <div class="change-item-heading"><span class="change-index"></span><label class="summary-label">変更概要<input data-field="summary" required maxlength="2000"></label><button type="button" class="icon-button remove-change" title="変更を削除" aria-label="変更を削除"><i data-lucide="trash-2"></i></button></div>
-      <div class="before-after"><label><span class="field-marker before-marker"></span>変更前<textarea data-field="before" rows="3" maxlength="12000" placeholder="未記載"></textarea></label><label><span class="field-marker after-marker"></span>変更後<textarea data-field="after" rows="3" maxlength="12000" placeholder="未記載"></textarea></label></div>
-      <details class="change-details"><summary>出典・不明点</summary><div class="before-after"><label>出典<textarea data-field="sources" rows="2"></textarea></label><label>不明点<textarea data-field="unknowns" rows="2"></textarea></label></div></details>
+      <div class="change-item-heading"><span class="change-index"></span><label class="summary-label">要件の概要<input data-field="summary" required maxlength="2000"></label><button type="button" class="icon-button remove-change" title="要件を削除" aria-label="要件を削除"><i data-lucide="trash-2"></i></button></div>
+      <div class="requirement-review">
+        <div class="requirement-spec">
+          <label><span class="field-marker before-marker"></span>変更前<textarea data-field="before" rows="3" maxlength="12000" placeholder="未記載"></textarea></label>
+          <label><span class="field-marker after-marker"></span>変更後<textarea data-field="after" rows="3" maxlength="12000" placeholder="未記載"></textarea></label>
+          <section class="answer-preview" hidden><h3>変更後への回答の反映</h3><ul></ul></section>
+          <details class="change-details"><summary>出典・不明点</summary><div class="before-after"><label>出典<textarea data-field="sources" rows="2"></textarea></label><label>不明点<textarea data-field="unknowns" rows="2"></textarea></label></div></details>
+          <p class="requirement-readiness muted"></p>
+        </div>
+        <section class="requirement-questions" aria-label="要件を確定するための質問">
+          <h2>確認の質問</h2>
+          <div class="question-list"></div>
+        </section>
+      </div>
+      <details class="requirement-chat">
+        <summary>LLM と要件を推敲</summary>
+        <p class="muted chat-help">質問や補足を送信できます。提案は確認して反映するまで要件を変更しません。</p>
+        <ol class="chat-log" aria-label="要件の会話履歴" aria-live="polite"></ol>
+        <div class="chat-proposal"></div>
+        <div class="chat-composer">
+          <label>LLM へのメッセージ<textarea class="chat-message" rows="2" maxlength="4000"></textarea></label>
+          <button type="button" class="button secondary chat-send">送信</button>
+        </div>
+        <p class="chat-status muted" role="status"></p>
+      </details>
     </article>
   </template>
 </body>

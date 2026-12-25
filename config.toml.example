@@ -10,7 +10,8 @@ redactor_headers = {}
 redactor_detection = "both"
 redactor_mask_level = "strong"
 allowed_hosts = ["127.0.0.1", "localhost"]
-scope_paths = []
+# 版一覧の取得対象。ディレクトリは末尾に / を付ける。
+scope_paths = ["仕様/"]
 exclude_paths = []
 search_mode = "hybrid"
 candidate_limit = 5

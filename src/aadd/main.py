@@ -42,6 +42,7 @@ def lifespan_for(settings, ai, kb):
         await asyncio.to_thread(store.interrupt)
         application.state.store = store
         application.state.workflow = Workflow(store, settings, ai, kb)
+        application.state.version_refresh_lock = asyncio.Lock()
         try:
             yield
         finally:

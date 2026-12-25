@@ -8,8 +8,10 @@ from fastapi.responses import Response
 from starlette.datastructures import UploadFile
 
 from aadd.attachments import extract
-from aadd.models import ChangeUpdate, MaskPreview, Project, RunRequest
-from aadd.storage import Conflict, editable
+from aadd.external import ServiceError
+from aadd.models import ChangeUpdate, MaskPreview, Project, RequirementChatReply, RequirementChatRequest, RunRequest
+from aadd.spec_versions import VersionCatalog, cache_key
+from aadd.storage import Conflict, editable, finish_write
 from aadd.workflow import update_changes
 
 
@@ -23,6 +25,33 @@ def services(request: Request):
 @router.get('/health')
 def health(request: Request):
     return {'status': 'ok', 'ai_configured': request.app.state.settings.ai_config.is_file()}
+
+
+def version_options(catalog: VersionCatalog | None):
+    return {'versions': catalog.versions() if catalog else [], 'fetched_at': catalog.fetched_at if catalog else None}
+
+
+@router.get('/spec-versions')
+def spec_versions(request: Request):
+    store, _ = services(request)
+    return version_options(store.version_catalog(cache_key(request.app.state.settings)))
+
+
+@router.post('/spec-versions/refresh')
+async def refresh_spec_versions(request: Request):
+    store, workflow = services(request)
+    settings = request.app.state.settings
+    lock = request.app.state.version_refresh_lock
+    if lock.locked():
+        raise Conflict('版一覧を取得中です。完了後に画面を再読み込みしてください。')
+    async with lock:
+        try:
+            paths = await workflow.kb.versioned_paths()
+        except ServiceError as error:
+            raise HTTPException(502, str(error)) from error
+        catalog = VersionCatalog.from_paths(paths, settings)
+        await finish_write(store.save_version_catalog, cache_key(settings), catalog)
+    return version_options(catalog)
 
 
 @router.get('/projects')
@@ -42,11 +71,12 @@ def save_uploads(directory: Path, project: Project, originals: list[bytes]) -> N
         raise
 
 
-async def read_project(request: Request) -> tuple[Project, list[bytes]]:
+async def read_project(request: Request) -> tuple[Project, list[bytes], str]:
     settings = request.app.state.settings
     async with request.form(max_files=settings.max_files, max_fields=3,
                             max_part_size=settings.max_input_chars * 4) as form:
         text = str(form.get('request', '')).strip()
+        version = str(form.get('spec_version', ''))
         files = [value for _, value in form.multi_items() if isinstance(value, UploadFile)]
         if len(text) > settings.max_input_chars or len(files) > settings.max_files:
             raise HTTPException(413, '入力が上限を超えています。')
@@ -56,7 +86,7 @@ async def read_project(request: Request) -> tuple[Project, list[bytes]]:
     if len(text) + sum(len(item.text) for item in attachments) > settings.max_input_chars:
         raise HTTPException(413, '入力と添付の抽出文字数の合計が上限を超えています。')
     title = text.splitlines()[0][:80] if text else attachments[0].filename
-    return Project(title=title, request=text, attachments=attachments), originals
+    return Project(title=title, request=text, attachments=attachments), originals, version
 
 
 async def read_attachments(files, settings):
@@ -71,7 +101,13 @@ async def read_attachments(files, settings):
 @router.post('/projects', status_code=201)
 async def create_project(request: Request):
     store, _ = services(request)
-    project, originals = await read_project(request)
+    project, originals, version = await read_project(request)
+    if not version:
+        raise ValueError('対象の仕様書バージョンを選択してください。')
+    catalog = await asyncio.to_thread(store.version_catalog, cache_key(request.app.state.settings))
+    if catalog is None:
+        raise Conflict('版一覧を取得してから、対象の仕様書バージョンを選択してください。')
+    project.spec_selection = catalog.select(version)
     directory = request.app.state.settings.data_dir / 'attachments' / project.id
     await asyncio.to_thread(save_uploads, directory, project, originals)
     try:
@@ -83,7 +119,7 @@ async def create_project(request: Request):
 
 @router.post('/extraction-previews', response_model=MaskPreview)
 async def preview_new_extraction(request: Request):
-    project, _ = await read_project(request)
+    project, _, _ = await read_project(request)
     return await services(request)[1].ai.preview_extraction(project)
 
 
@@ -113,6 +149,35 @@ def delete_project(project_id: str, request: Request):
 def save_changes(project_id: str, update: ChangeUpdate, request: Request):
     store, _ = services(request)
     return store.update(project_id, lambda item: update_changes(item, update))
+
+
+@router.post('/projects/{project_id}/changes/{change_id}/chat')
+async def chat_about_requirement(project_id: str, change_id: str, body: RequirementChatRequest,
+                                 request: Request) -> RequirementChatReply:
+    store, workflow = services(request)
+    project = await asyncio.to_thread(store.get, project_id)
+    check_chat_target(project, change_id, body)
+    try:
+        reply = await workflow.ai.chat_about_requirement(body)
+    except ServiceError as error:
+        raise HTTPException(502, str(error)) from error
+    if reply.proposal:
+        try:
+            reply.proposal.validate_answers_for(body.draft)
+        except ValueError as error:
+            raise HTTPException(502, str(error)) from error
+    check_chat_target(await asyncio.to_thread(store.get, project_id), change_id, body)
+    return reply
+
+
+def check_chat_target(project: Project, change_id: str, body: RequirementChatRequest) -> None:
+    editable(project)
+    if project.revision != body.revision:
+        raise Conflict('古い版です。案件を再読込みしてください。')
+    if body.draft.id != change_id:
+        raise ValueError('要件 ID が一致しません。')
+    if not any(change.id == change_id for change in project.changes):
+        raise KeyError('要件が見つかりません。')
 
 
 @router.post('/projects/{project_id}/extractions', status_code=202)

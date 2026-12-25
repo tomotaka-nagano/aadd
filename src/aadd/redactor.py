@@ -92,18 +92,18 @@ class Redactor:
         self.settings = settings
         self.transport = transport
 
-    async def post(self, endpoint: str, payload: dict, schema: type[Response], *,
-                   files: dict[str, tuple[str, bytes, str]] | None = None) -> Response:
+    async def request(self, method: str, endpoint: str, schema: type[Response], *, payload: dict | None = None,
+                      files: dict[str, tuple[str, bytes, str]] | None = None) -> Response:
         async def operation():
             async with httpx.AsyncClient(timeout=self.settings.timeout_seconds, transport=self.transport) as client:
                 url = self.settings.redactor_url.rstrip('/') + endpoint
                 headers = httpx.Headers(self.settings.redactor_headers)
                 if files is None:
-                    response = await client.post(url, json=payload, headers=headers)
+                    response = await client.request(method, url, json=payload, headers=headers)
                 else:
                     headers.pop('content-type', None)
-                    response = await client.post(url, data={'manifest': json.dumps(payload)}, files=files,
-                                                 headers=headers)
+                    form = {'manifest': json.dumps(payload)} if payload is not None else None
+                    response = await client.request(method, url, data=form, files=files, headers=headers)
                 response.raise_for_status()
                 return schema.model_validate(response.json())
 
@@ -113,16 +113,18 @@ class Redactor:
         parts: list[dict[str, JsonValue]] = [{'id': str(index), 'text': text} for index, text in enumerate(texts)]
         return await self.mask_parts(parts)
 
-    async def mask_markdown(self, text: str) -> MaskResult:
-        filename = 'specification.md'
+    async def mask_markdown(self, text: str, *, filename: str) -> MaskResult:
         parts: list[dict[str, JsonValue]] = [{'id': '0', 'file': {'filename': filename}}]
         return await self.mask_parts(parts, files={'0': (filename, text.encode('utf-8'), 'text/markdown')})
+
+    async def mask_document_reference(self, content_hash: str) -> MaskResult:
+        return await self.mask_parts([{'id': '0', 'content_hash': content_hash}])
 
     async def mask_parts(self, parts: list[dict[str, JsonValue]], *,
                          files: dict[str, tuple[str, bytes, str]] | None = None) -> MaskResult:
         payload = {'parts': parts, 'detection': self.settings.redactor_detection,
                    'mask_level': self.settings.redactor_mask_level}
-        result = await self.post('/mask', payload, MaskResult, files=files)
+        result = await self.request('POST', '/mask', MaskResult, payload=payload, files=files)
         if [part.id for part in result.masked_parts] != [part['id'] for part in parts]:
             raise ServiceError('マスクAPIの応答に入力と対応しないパートがあります。')
         return result
@@ -130,6 +132,6 @@ class Redactor:
     async def unmask(self, value: JsonValue, mapping: list[dict[str, JsonValue]]) -> JsonValue:
         restored = []
         for text in strings(value):
-            result = await self.post('/unmask', {'text': text, 'mapping': mapping}, UnmaskResult)
+            result = await self.request('POST', '/unmask', UnmaskResult, payload={'text': text, 'mapping': mapping})
             restored.append(result.restored_text)
         return replace_strings(value, iter(restored))
